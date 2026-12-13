@@ -105,7 +105,7 @@ def parse_messages(
         row
         for row in rows
         if row.x >= chat_left
-        and row.y >= top
+        and row.y + row.h > top
         and row.y + row.h <= bottom
         and not _is_noise(row)
     ]

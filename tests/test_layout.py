@@ -63,6 +63,18 @@ def test_parse_group_title_prefers_left_title_over_right_icons():
     assert parse_group_title(rows, 1760, 1280, 0.34) == "bot-test"
 
 
+def test_sender_row_overlapping_title_boundary_is_kept():
+    rows = [
+        OcrRow("bot-test （2）", 631, 42, 161, 30),
+        OcrRow("DustinQ", 739, 108, 92, 27),
+        OcrRow("@dq抱特测试一下", 764, 166, 240, 36),
+    ]
+    msgs = parse_messages(rows, 1760, 1280, "bot-test", 0.34)
+    assert len(msgs) == 1
+    assert msgs[0].sender == "DustinQ"
+    assert msgs[0].text == "@dq抱特测试一下"
+
+
 def test_multiline_message_is_merged():
     rows = [
         OcrRow("bot-test", 697, 92, 100, 30),
