@@ -62,3 +62,11 @@ def test_baseline_can_be_set_explicitly():
     assert [
         m.text for m in t.observe([msg("A", "existing"), msg("A", "new")])
     ] == ["new"]
+
+
+def test_whitespace_jitter_does_not_requeue():
+    t = MessageTracker()
+    t.observe([msg("A", "hello"), msg("A", "@dq抱特 测试")])
+    assert t.observe(
+        [msg("A", "hello"), msg("A", "@dq抱特测试")]
+    ) == []

@@ -3,13 +3,18 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Sequence
 
+from bridge.layout import normalize_text
 from bridge.models import ParsedMessage
 
 MessageKey = tuple[str, str, str]
 
 
 def key_of(message: ParsedMessage) -> MessageKey:
-    return (message.sender, message.text, message.direction)
+    return (
+        message.sender,
+        normalize_text(message.text),
+        message.direction,
+    )
 
 
 class MessageTracker:
