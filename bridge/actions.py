@@ -26,7 +26,7 @@ class ActionDeps:
 
 def find_send_button(rows: Sequence[OcrRow]) -> OcrRow | None:
     for row in rows:
-        if "发送" in row.text:
+        if normalize_text(row.text) == "发送":
             return row
     return None
 

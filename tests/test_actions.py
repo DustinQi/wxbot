@@ -67,6 +67,14 @@ def test_find_send_button_returns_none():
     assert find_send_button([OcrRow("hello", 0, 0, 10, 10)]) is None
 
 
+def test_find_send_button_ignores_message_text_containing_send():
+    rows = [
+        OcrRow("流水线发送测试", 642, 1016, 205, 37),
+        OcrRow("发送", 1639, 1195, 51, 28),
+    ]
+    assert find_send_button(rows) == rows[1]
+
+
 def test_send_button_click_point_uses_center():
     w = WindowInfo(127, 828, 39, 880, 640)
     p = send_button_click_point(
