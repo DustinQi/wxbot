@@ -111,6 +111,30 @@ def paste_text(text: str) -> None:
     CGEventPost(kCGHIDEventTap, up)
 
 
+def clear_input_text() -> None:
+    from Quartz import (
+        CGEventCreateKeyboardEvent,
+        CGEventPost,
+        CGEventSetFlags,
+        kCGHIDEventTap,
+        kCGEventFlagMaskCommand,
+    )
+
+    def press(keycode: int, flags: int = 0) -> None:
+        down = CGEventCreateKeyboardEvent(None, keycode, True)
+        up = CGEventCreateKeyboardEvent(None, keycode, False)
+        if flags:
+            CGEventSetFlags(down, flags)
+            CGEventSetFlags(up, flags)
+        CGEventPost(kCGHIDEventTap, down)
+        time.sleep(0.02)
+        CGEventPost(kCGHIDEventTap, up)
+
+    press(0x00, kCGEventFlagMaskCommand)  # Cmd+A
+    time.sleep(0.05)
+    press(0x33)  # Delete
+
+
 def activate_wechat() -> None:
     from AppKit import NSRunningApplication
 
@@ -131,6 +155,7 @@ def build_sender(config: Config, logger) -> Sender:
         image_size=image_size,
         click=click_at,
         paste=paste_text,
+        clear_input=clear_input_text,
         activate=activate_wechat,
         ensure_unminimized=lambda window: set_minimized(window, False),
         sleep=time.sleep,

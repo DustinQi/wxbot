@@ -17,6 +17,7 @@ class ActionDeps:
     image_size: Callable[[Any], tuple[int, int]]
     click: Callable[[float, float], None]
     paste: Callable[[str], None]
+    clear_input: Callable[[], None]
     activate: Callable[[], None]
     ensure_unminimized: Callable[[WindowInfo], None]
     sleep: Callable[[float], None]
@@ -136,6 +137,8 @@ class Sender:
         input_x, input_y = input_click_point(window)
         deps.click(input_x, input_y)
         deps.sleep(0.1)
+        deps.clear_input()
+        deps.sleep(0.05)
         deps.paste(text)
         deps.sleep(0.2)
 
@@ -157,7 +160,7 @@ class Sender:
             rows, text, width, height, deps.chat_pane_x_ratio
         ):
             return True
-        if _has_outgoing_text(
+        if not _input_has_text(
             rows, text, width, height, deps.chat_pane_x_ratio
         ):
             return True
@@ -167,4 +170,12 @@ class Sender:
         image = deps.capture_region(window)
         rows = deps.ocr(image)
         width, height = deps.image_size(image)
-        return verify_sent(rows, text, width, height, deps.chat_pane_x_ratio)
+        if verify_sent(
+            rows, text, width, height, deps.chat_pane_x_ratio
+        ):
+            return True
+        if _input_has_text(
+            rows, text, width, height, deps.chat_pane_x_ratio
+        ):
+            deps.clear_input()
+        return False

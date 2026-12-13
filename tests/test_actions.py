@@ -15,6 +15,8 @@ SEND = OcrRow("发送", 1676, 1251, 83, 28)
 OUT = OcrRow("spike 测试回复", 1420, 960, 180, 34)
 PLACEHOLDER = OcrRow("长按触控板 语音输入", 800, 1100, 300, 25)
 INPUT = OcrRow("spike 测试回复", 800, 1100, 200, 25)
+OLD_OUT = OcrRow("好的，我看看", 1420, 600, 180, 34)
+INPUT_SAME = OcrRow("好的，我看看", 800, 1100, 200, 25)
 
 
 class FakeDeps:
@@ -24,6 +26,7 @@ class FakeDeps:
         self.clicks = []
         self.paste_calls = []
         self.sleeps = []
+        self.clear_calls = 0
         self.activations = 0
         self.unminimized = 0
         self.window = WINDOW
@@ -47,6 +50,9 @@ class FakeDeps:
 
     def paste(self, text):
         self.paste_calls.append(text)
+
+    def clear_input(self):
+        self.clear_calls += 1
 
     def activate(self):
         self.activations += 1
@@ -116,15 +122,34 @@ def test_sender_happy_path():
     assert len(deps.clicks) == 2
     assert deps.activations == 1
     assert deps.unminimized == 1
+    assert deps.clear_calls == 1
 
 
 def test_sender_retries_once_when_text_still_in_input():
     deps = FakeDeps([[SEND], [INPUT], [OUT, PLACEHOLDER]])
     assert Sender(deps).send_text("spike 测试回复") is True
     assert len(deps.clicks) == 3
+    assert deps.clear_calls == 1
 
 
 def test_sender_returns_false_after_retry_failure():
     deps = FakeDeps([[SEND], [INPUT], [INPUT]])
     assert Sender(deps).send_text("spike 测试回复") is False
     assert len(deps.clicks) == 3
+    assert deps.clear_calls == 2
+
+
+def test_stale_identical_outgoing_bubble_does_not_count_as_sent():
+    deps = FakeDeps(
+        [[SEND], [OLD_OUT, INPUT_SAME], [OLD_OUT, INPUT_SAME]]
+    )
+    assert Sender(deps).send_text("好的，我看看") is False
+    assert len(deps.clicks) == 3
+    assert deps.clear_calls == 2
+
+
+def test_cleared_input_without_bubble_is_treated_as_sent():
+    deps = FakeDeps([[SEND], [PLACEHOLDER]])
+    assert Sender(deps).send_text("好的，我看看") is True
+    assert len(deps.clicks) == 2
+    assert deps.clear_calls == 1
