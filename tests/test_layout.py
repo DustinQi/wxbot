@@ -100,6 +100,17 @@ def test_wide_incoming_bubble_stays_in():
     assert msgs[0].sender == "DustinQ"
 
 
+def test_message_near_input_is_kept():
+    rows = [
+        OcrRow("bot-test （2）", 631, 42, 161, 30),
+        OcrRow("DustinQ", 739, 880, 92, 27),
+        OcrRow("@dq抱特 底部消息", 762, 940, 400, 30),
+    ]
+    msgs = parse_messages(rows, 1760, 1280, "bot-test", 0.34)
+    assert len(msgs) == 1
+    assert msgs[0].text == "@dq抱特 底部消息"
+
+
 def test_multiline_message_is_merged():
     rows = [
         OcrRow("bot-test", 697, 92, 100, 30),

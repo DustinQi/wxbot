@@ -17,6 +17,10 @@ _SYSTEM_MARKERS = (
     "以上是打招呼的内容",
 )
 
+TITLE_HEIGHT_RATIO = 0.10
+INPUT_AREA_RATIO = 0.76
+OUTGOING_MIN_X_RATIO = 0.20
+
 
 def normalize_text(text: str) -> str:
     normalized = unicodedata.normalize("NFKC", text)
@@ -82,7 +86,7 @@ def _block_direction(
     if sender is not None:
         return "in"
     min_x = min(row.x for row, _ in block)
-    if min_x >= chat_left + 0.2 * chat_width:
+    if min_x >= chat_left + OUTGOING_MIN_X_RATIO * chat_width:
         return "out"
     return "in"
 
@@ -102,8 +106,8 @@ def parse_messages(
     image_height: float,
     group: str,
     chat_pane_x_ratio: float,
-    title_height_ratio: float = 0.10,
-    input_y_ratio: float = 0.72,
+    title_height_ratio: float = TITLE_HEIGHT_RATIO,
+    input_y_ratio: float = INPUT_AREA_RATIO,
 ) -> list[ParsedMessage]:
     chat_left = image_width * chat_pane_x_ratio
     chat_width = image_width - chat_left

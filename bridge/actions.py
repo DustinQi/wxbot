@@ -4,7 +4,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from bridge.layout import normalize_text
+from bridge.layout import INPUT_AREA_RATIO, normalize_text
 from bridge.models import OcrRow
 from bridge.window import WindowInfo, image_to_screen
 
@@ -92,7 +92,7 @@ def _input_has_text(
     chat_left = image_width * chat_pane_x_ratio
     chat_width = image_width - chat_left
     threshold = chat_left + 0.55 * chat_width
-    input_top = image_height * 0.72
+    input_top = image_height * INPUT_AREA_RATIO
     for row in rows:
         if row.y < input_top:
             continue
