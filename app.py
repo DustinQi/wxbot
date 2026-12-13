@@ -60,8 +60,10 @@ def load_system_prompt() -> str:
         return "你是家庭群里的智能助手，回答亲切、简洁、口语化。"
 
 
-def capture_current_window() -> Any:
+def capture_current_window(logger=None) -> Any:
     window = find_wechat_window()
+    if logger is not None:
+        logger.debug("wechat window: %s", window)
     if window is None:
         return None
     return capture_window_image(window.window_id)
@@ -191,6 +193,7 @@ def build_monitor(config: Config, logger) -> Monitor:
         base_url=config.deepseek_base_url,
         timeout_s=20.0,
         max_attempts=3,
+        logger=logger,
     )
     chat = ChatService(
         client=client,
@@ -201,7 +204,7 @@ def build_monitor(config: Config, logger) -> Monitor:
         error_notice_in_group=config.error_notice_in_group,
     )
     deps = MonitorDeps(
-        capture=capture_current_window,
+        capture=lambda: capture_current_window(logger),
         ocr=build_ocr(config, logger),
         image_size=image_size,
         tracker=MessageTracker(),

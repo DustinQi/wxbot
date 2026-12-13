@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -72,16 +73,6 @@ class Monitor:
         for message in deps.tracker.observe(messages):
             if message.direction != "in":
                 continue
-            if not mentions_bot(
-                message.text,
-                deps.config.bot_nickname,
-                deps.config.bot_nickname_aliases,
-            ):
-                continue
-            if len(self._pending) >= deps.config.max_pending_messages:
-                deps.logger.warning("pending queue full; dropping message")
-                continue
-            self._pending.append(message)
             if deps.config.log_message_text:
                 deps.logger.info(
                     "new message from %s: %s",
@@ -94,6 +85,16 @@ class Monitor:
                     message.sender,
                     len(message.text),
                 )
+            if not mentions_bot(
+                message.text,
+                deps.config.bot_nickname,
+                deps.config.bot_nickname_aliases,
+            ):
+                continue
+            if len(self._pending) >= deps.config.max_pending_messages:
+                deps.logger.warning("pending queue full; dropping message")
+                continue
+            self._pending.append(message)
         return True
 
     def tick(self) -> None:
@@ -103,8 +104,18 @@ class Monitor:
 
         while self._pending:
             message = self._pending.popleft()
+            started = time.monotonic()
             result = deps.chat.handle_group_message(
                 message.group, message.sender, message.text
+            )
+            elapsed = time.monotonic() - started
+            deps.logger.info(
+                "chat group=%s sender=%s elapsed=%.2fs reply_chars=%d error=%s",
+                message.group,
+                message.sender,
+                elapsed,
+                len(result.reply) if result.reply else 0,
+                result.error,
             )
             if result.error:
                 deps.logger.error("chat error: %s", result.error)
@@ -114,13 +125,21 @@ class Monitor:
             chunks = split_reply(
                 result.reply, deps.config.max_reply_chars
             )
-            for chunk in chunks:
+            deps.logger.info("reply chunks=%d", len(chunks))
+            for index, chunk in enumerate(chunks, start=1):
                 if not self._capture_new():
                     deps.logger.warning(
                         "group no longer whitelisted; aborting send"
                     )
                     return
-                if not deps.sender.send_text(chunk):
+                ok = deps.sender.send_text(chunk)
+                deps.logger.info(
+                    "send chunk=%d/%d ok=%s",
+                    index,
+                    len(chunks),
+                    ok,
+                )
+                if not ok:
                     deps.logger.error("failed to send reply chunk")
                     break
                 self._capture_new()

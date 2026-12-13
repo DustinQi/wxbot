@@ -13,9 +13,16 @@ class FakeChoice:
         self.message = FakeMessage(content)
 
 
+class FakeUsage:
+    prompt_tokens = 3
+    completion_tokens = 4
+    total_tokens = 7
+
+
 class FakeResponse:
     def __init__(self, content):
         self.choices = [FakeChoice(content)]
+        self.usage = FakeUsage()
 
 
 class FakeCompletions:
@@ -60,6 +67,17 @@ class SleepRecorder:
 
     def __call__(self, seconds):
         self.calls.append(seconds)
+
+
+class RecordingLogger:
+    def __init__(self):
+        self.calls = []
+
+    def info(self, *args, **kwargs):
+        self.calls.append(("info", args))
+
+    def warning(self, *args, **kwargs):
+        self.calls.append(("warning", args))
 
 
 MESSAGES = [{"role": "user", "content": "hi"}]
@@ -130,3 +148,20 @@ def test_empty_content_is_retried():
     )
     assert client.reply(MESSAGES) == "ok"
     assert sleep.calls == [1.0]
+
+
+def test_logs_model_and_usage():
+    factory = FakeFactory([FakeResponse("ok")])
+    logger = RecordingLogger()
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-chat",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+        logger=logger,
+    )
+    assert client.reply(MESSAGES) == "ok"
+    text = str(logger.calls)
+    assert "deepseek-chat" in text
+    assert "usage" in text.lower()

@@ -1,5 +1,3 @@
-import logging
-
 from bridge.dedupe import MessageTracker
 from bridge.models import OcrRow
 from bridge.monitor import Monitor, MonitorDeps
@@ -72,13 +70,32 @@ def frame(*groups, title=TITLE):
     return FakeImage(rows)
 
 
-def make_monitor(frames, reply="你好呀", error=None):
+class RecordingLogger:
+    def __init__(self):
+        self.calls = []
+
+    def debug(self, *args, **kwargs):
+        self.calls.append(("debug", args))
+
+    def info(self, *args, **kwargs):
+        self.calls.append(("info", args))
+
+    def warning(self, *args, **kwargs):
+        self.calls.append(("warning", args))
+
+    def error(self, *args, **kwargs):
+        self.calls.append(("error", args))
+
+    def exception(self, *args, **kwargs):
+        self.calls.append(("exception", args))
+
+
+def make_monitor(frames, reply="你好呀", error=None, logger=None):
     capture = FakeCapture(frames)
     chat = FakeChat(reply=reply, error=error)
     sender = FakeSender()
-    logger = logging.getLogger("test.monitor")
-    logger.handlers = [logging.NullHandler()]
-    logger.setLevel(logging.CRITICAL)
+    if logger is None:
+        logger = RecordingLogger()
     deps = MonitorDeps(
         capture=capture,
         ocr=lambda image: image.rows,
@@ -202,3 +219,33 @@ def test_error_result_does_not_send():
     mon.tick()
     assert sender.sent == []
     assert len(chat.calls) == 1
+
+
+def test_non_at_messages_are_logged():
+    logger = RecordingLogger()
+    mon, _, _, _ = make_monitor(
+        [
+            frame(message_rows("hello", 300)),
+            frame(
+                message_rows("hello", 300),
+                message_rows("普通消息", 500),
+            ),
+        ],
+        logger=logger,
+    )
+    mon.tick()
+    mon.tick()
+    assert any("普通消息" in str(call) for call in logger.calls)
+
+
+def test_reply_latency_and_send_are_logged():
+    logger = RecordingLogger()
+    mon, _, _, _ = make_monitor(
+        [frame(), frame(message_rows("@dq抱特 测试", 500))],
+        logger=logger,
+    )
+    mon.tick()
+    mon.tick()
+    text = str(logger.calls)
+    assert "elapsed=" in text
+    assert "send chunk" in text
