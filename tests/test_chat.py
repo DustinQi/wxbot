@@ -1,0 +1,77 @@
+from core.chat import ChatService
+from core.deepseek import DeepSeekError
+from core.memory import GroupMemory
+
+
+class FakeDeepSeek:
+    def __init__(self, reply):
+        self.reply_text = reply
+        self.last_messages = None
+        self.calls = 0
+
+    def reply(self, messages):
+        self.calls += 1
+        self.last_messages = messages
+        return self.reply_text
+
+
+class FailingDeepSeek:
+    def __init__(self):
+        self.last_messages = None
+
+    def reply(self, messages):
+        self.last_messages = messages
+        raise DeepSeekError("boom")
+
+
+def test_success_passes_system_and_prefixed_history():
+    fake = FakeDeepSeek("你好呀")
+    mem = GroupMemory(2, 30, clock=lambda: 0.0)
+    svc = ChatService(fake, mem, "你是家庭助手", error_notice_in_group=True)
+    result = svc.handle_group_message("g1", "Alice", "你好")
+    assert result.reply == "你好呀"
+    assert result.error is None
+    assert fake.last_messages[0] == {"role": "system", "content": "你是家庭助手"}
+    assert fake.last_messages[1]["content"] == "[Alice] 你好"
+
+
+def test_second_turn_includes_assistant_history():
+    fake = FakeDeepSeek("你好呀")
+    mem = GroupMemory(2, 30, clock=lambda: 0.0)
+    svc = ChatService(fake, mem, "sys", error_notice_in_group=True)
+    svc.handle_group_message("g1", "Alice", "你好")
+    svc.handle_group_message("g1", "Bob", "继续")
+    assert [m["role"] for m in fake.last_messages] == [
+        "system",
+        "user",
+        "assistant",
+        "user",
+    ]
+    assert fake.last_messages[-1]["content"] == "[Bob] 继续"
+
+
+def test_error_returns_notice_when_enabled():
+    svc = ChatService(
+        FailingDeepSeek(), GroupMemory(2, 30), "sys", error_notice_in_group=True
+    )
+    result = svc.handle_group_message("g1", "Alice", "hi")
+    assert result.reply == "AI 暂时不可用，请稍后再试"
+    assert result.error is not None
+
+
+def test_error_notice_disabled_returns_none():
+    svc = ChatService(
+        FailingDeepSeek(), GroupMemory(2, 30), "sys", error_notice_in_group=False
+    )
+    result = svc.handle_group_message("g1", "Alice", "hi")
+    assert result.reply is None
+    assert result.error is not None
+
+
+def test_groups_have_separate_history():
+    fake = FakeDeepSeek("ok")
+    mem = GroupMemory(2, 30, clock=lambda: 0.0)
+    svc = ChatService(fake, mem, "sys", error_notice_in_group=True)
+    svc.handle_group_message("g1", "Alice", "one")
+    svc.handle_group_message("g2", "Bob", "two")
+    assert [m["content"] for m in fake.last_messages] == ["sys", "[Bob] two"]
