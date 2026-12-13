@@ -8,8 +8,9 @@ def msg(sender, text, direction="in", y=0.0):
     )
 
 
-def test_key_of_uses_sender_text_direction():
-    assert key_of(msg("A", "hi")) == ("A", "hi", "in")
+def test_key_of_uses_normalized_text_and_direction():
+    assert key_of(msg("A", "hi")) == ("hi", "in")
+    assert key_of(msg("B", "@dq抱特 测试")) == ("@dq抱特测试", "in")
 
 
 def test_first_observe_is_baseline():
@@ -69,4 +70,12 @@ def test_whitespace_jitter_does_not_requeue():
     t.observe([msg("A", "hello"), msg("A", "@dq抱特 测试")])
     assert t.observe(
         [msg("A", "hello"), msg("A", "@dq抱特测试")]
+    ) == []
+
+
+def test_sender_jitter_does_not_requeue():
+    t = MessageTracker()
+    t.observe([msg("DustinQ", "@dq抱特 我刚才问了你什么")])
+    assert t.observe(
+        [msg("群成员", "@dq抱特 我刚才问了你什么")]
     ) == []
