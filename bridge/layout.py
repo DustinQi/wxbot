@@ -73,9 +73,18 @@ def parse_group_title(
     return normalize_group_name(title)
 
 
-def _direction(row: OcrRow, chat_left: float, chat_width: float) -> Direction:
-    center_x = row.x + row.w / 2
-    return "out" if center_x > chat_left + 0.55 * chat_width else "in"
+def _block_direction(
+    block: Sequence[tuple[OcrRow, str | None]],
+    chat_left: float,
+    chat_width: float,
+) -> Direction:
+    _first_row, sender = block[0]
+    if sender is not None:
+        return "in"
+    min_x = min(row.x for row, _ in block)
+    if min_x >= chat_left + 0.2 * chat_width:
+        return "out"
+    return "in"
 
 
 def _is_noise(row: OcrRow) -> bool:
@@ -113,14 +122,10 @@ def parse_messages(
     if not filtered:
         return []
 
-    directions = [_direction(row, chat_left, chat_width) for row in filtered]
-
     def is_sender_candidate(index: int) -> bool:
         if index + 1 >= len(filtered):
             return False
         row, nxt = filtered[index], filtered[index + 1]
-        if directions[index] != "in" or directions[index + 1] != "in":
-            return False
         if len(row.text.strip()) > 20:
             return False
         top_gap = nxt.y - row.y
@@ -137,31 +142,35 @@ def parse_messages(
             pending_sender = filtered[index].text.strip()
             index += 1
             continue
-        sender = pending_sender if directions[index] == "in" else None
-        entries.append((filtered[index], sender))
+        entries.append((filtered[index], pending_sender))
         pending_sender = None
         index += 1
+
+    if not entries:
+        return []
 
     blocks: list[list[tuple[OcrRow, str | None]]] = []
     current = [entries[0]]
     for entry in entries[1:]:
         previous_row = current[-1][0]
-        row = entry[0]
-        same_direction = _direction(
-            previous_row, chat_left, chat_width
-        ) == _direction(row, chat_left, chat_width)
+        row, sender = entry
         gap = row.y - previous_row.y
-        if same_direction and gap <= 1.8 * max(previous_row.h, row.h):
-            current.append(entry)
-        else:
+        same_x = abs(row.x - previous_row.x) <= 40
+        if (
+            sender is not None
+            or gap > 1.8 * max(previous_row.h, row.h)
+            or not same_x
+        ):
             blocks.append(current)
             current = [entry]
+        else:
+            current.append(entry)
     blocks.append(current)
 
     messages: list[ParsedMessage] = []
     for order, block in enumerate(blocks):
         first_row, sender = block[0]
-        direction = _direction(first_row, chat_left, chat_width)
+        direction = _block_direction(block, chat_left, chat_width)
         text = "\n".join(row.text.strip() for row, _ in block)
         if direction == "out":
             sender = ""

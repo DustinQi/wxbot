@@ -75,6 +75,31 @@ def test_sender_row_overlapping_title_boundary_is_kept():
     assert msgs[0].text == "@dq抱特测试一下"
 
 
+def test_multiline_outgoing_bubble_is_classified_out():
+    rows = [
+        OcrRow("bot-test （2）", 697, 92, 163, 33),
+        OcrRow("@dq抱特 你看这样行吗", 1100, 500, 600, 30),
+        OcrRow("行吗", 1100, 535, 120, 30),
+    ]
+    msgs = parse_messages(rows, 1760, 1280, "bot-test", 0.34)
+    assert len(msgs) == 1
+    assert msgs[0].direction == "out"
+    assert msgs[0].text == "@dq抱特 你看这样行吗\n行吗"
+
+
+def test_wide_incoming_bubble_stays_in():
+    rows = [
+        OcrRow("bot-test （2）", 697, 92, 163, 33),
+        OcrRow("DustinQ", 739, 440, 92, 27),
+        OcrRow("@dq抱特 这个很长的问题", 762, 500, 900, 30),
+        OcrRow("继续一行", 762, 535, 120, 30),
+    ]
+    msgs = parse_messages(rows, 1760, 1280, "bot-test", 0.34)
+    assert len(msgs) == 1
+    assert msgs[0].direction == "in"
+    assert msgs[0].sender == "DustinQ"
+
+
 def test_multiline_message_is_merged():
     rows = [
         OcrRow("bot-test", 697, 92, 100, 30),
