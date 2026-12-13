@@ -55,6 +55,14 @@ def test_parse_group_title_strips_member_count():
     assert parse_group_title(ROWS, 1896, 1416, 0.34) == "bot-test"
 
 
+def test_parse_group_title_prefers_left_title_over_right_icons():
+    rows = [
+        OcrRow("目、6…", 1504, 38, 209, 34),
+        OcrRow("bot-test （2）", 631, 42, 161, 30),
+    ]
+    assert parse_group_title(rows, 1760, 1280, 0.34) == "bot-test"
+
+
 def test_multiline_message_is_merged():
     rows = [
         OcrRow("bot-test", 697, 92, 100, 30),

@@ -69,7 +69,7 @@ def parse_group_title(
     ]
     if not candidates:
         return ""
-    title = min(candidates, key=lambda row: row.y).text
+    title = min(candidates, key=lambda row: (row.x, row.y)).text
     return normalize_group_name(title)
 
 
