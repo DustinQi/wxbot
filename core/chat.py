@@ -6,6 +6,10 @@ from core.deepseek import DeepSeekError
 from core.memory import GroupMemory
 
 ERROR_NOTICE = "AI 暂时不可用，请稍后再试"
+FALLBACK_SYSTEM = (
+    "你是小齐哥，家庭群里的 AI 助手。回答亲切、简洁、口语化，"
+    "不冒充大号本人。"
+)
 
 
 @dataclass(frozen=True)
@@ -19,20 +23,40 @@ class ChatService:
         self,
         client,
         memory: GroupMemory,
-        system_prompt: str,
+        system_prompt=None,
         error_notice_in_group: bool = True,
+        prompt_builder=None,
+        logger=None,
     ) -> None:
         self._client = client
         self._memory = memory
-        self._system_prompt = system_prompt
+        if prompt_builder is None and hasattr(system_prompt, "build"):
+            prompt_builder = system_prompt
+            system_prompt = None
+        self._system_prompt = (
+            system_prompt if isinstance(system_prompt, str) else ""
+        )
+        self._prompt_builder = prompt_builder
         self._error_notice_in_group = error_notice_in_group
+        self._logger = logger
 
     def handle_group_message(
         self, group: str, sender: str, text: str
     ) -> ChatResult:
         self._memory.clear_if_expired(group)
         self._memory.append_user(group, sender, text)
-        messages = [{"role": "system", "content": self._system_prompt}]
+        if self._prompt_builder is not None:
+            try:
+                system = self._prompt_builder.build(group, sender)
+            except Exception:
+                if self._logger is not None:
+                    self._logger.exception(
+                        "prompt builder failed; using fallback"
+                    )
+                system = self._system_prompt or FALLBACK_SYSTEM
+        else:
+            system = self._system_prompt
+        messages = [{"role": "system", "content": system}]
         messages.extend(self._memory.get_messages(group))
 
         try:

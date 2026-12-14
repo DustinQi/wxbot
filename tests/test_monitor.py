@@ -3,12 +3,14 @@ from bridge.models import OcrRow
 from bridge.monitor import Monitor, MonitorDeps
 from config import load_config
 from core.chat import ChatResult
+from core.quota import QUOTA_NOTICE, QuotaDecision, QuotaStore
 
 TITLE = OcrRow("bot-test （2）", 697, 92, 163, 33)
 BASE = {
     "DEEPSEEK_API_KEY": "sk-test",
-    "BOT_NICKNAME": "dq抱特",
+    "BOT_NICKNAME": "小齐哥",
     "ALLOWED_GROUPS": "bot-test",
+    "PRIMARY_USERS": "DustinQ",
 }
 
 
@@ -48,10 +50,35 @@ class FakeChat:
 class FakeSender:
     def __init__(self):
         self.sent = []
+        self.quotes = []
 
-    def send_text(self, text):
+    def send_text(self, text, quote=None):
         self.sent.append(text)
+        self.quotes.append(quote)
         return True
+
+
+class FakeCollector:
+    def __init__(self):
+        self.appends = []
+
+    def append(self, group, sender, text, ts=None):
+        self.appends.append((group, sender, text))
+
+
+class FailingCollector:
+    def append(self, group, sender, text, ts=None):
+        raise RuntimeError("collector down")
+
+
+class FakeQuota:
+    def __init__(self, decisions):
+        self._decisions = iter(decisions)
+        self.calls = []
+
+    def check_and_consume(self, group, sender):
+        self.calls.append((group, sender))
+        return next(self._decisions)
 
 
 def message_rows(text, y, sender="DustinQ", direction="in"):
@@ -90,7 +117,16 @@ class RecordingLogger:
         self.calls.append(("exception", args))
 
 
-def make_monitor(frames, reply="你好呀", error=None, logger=None):
+def make_monitor(
+    frames,
+    reply="你好呀",
+    error=None,
+    logger=None,
+    collector=None,
+    env=None,
+    quota=None,
+    refresh_chat=None,
+):
     capture = FakeCapture(frames)
     chat = FakeChat(reply=reply, error=error)
     sender = FakeSender()
@@ -103,16 +139,19 @@ def make_monitor(frames, reply="你好呀", error=None, logger=None):
         tracker=MessageTracker(),
         chat=chat,
         sender=sender,
-        config=load_config(BASE),
+        config=load_config({**BASE, **(env or {})}),
         logger=logger,
         sleep=lambda seconds: None,
+        collector=collector,
+        quota=quota,
+        refresh_chat=refresh_chat,
     )
     return Monitor(deps), capture, chat, sender
 
 
 def test_startup_baseline_does_not_reply():
     mon, _, chat, sender = make_monitor(
-        [frame(message_rows("@dq抱特 测试", 300))]
+        [frame(message_rows("@小齐哥 测试", 300))]
     )
     mon.tick()
     assert sender.sent == []
@@ -125,14 +164,53 @@ def test_at_message_gets_reply():
             frame(message_rows("hello", 300)),
             frame(
                 message_rows("hello", 300),
-                message_rows("@dq抱特 测试", 500),
+                message_rows("@小齐哥 测试", 500),
             ),
         ]
     )
     mon.tick()
     mon.tick()
     assert sender.sent == ["你好呀"]
-    assert chat.calls == [("bot-test", "DustinQ", "@dq抱特 测试")]
+    assert chat.calls == [("bot-test", "DustinQ", "测试")]
+
+
+def test_empty_mention_is_ignored():
+    mon, _, chat, sender = make_monitor(
+        [frame(), frame(message_rows("@小齐哥", 500))]
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == []
+    assert sender.sent == []
+
+
+def test_empty_mention_does_not_consume_quota():
+    quota = FakeQuota([])
+    mon, _, _, _ = make_monitor(
+        [frame(), frame(message_rows("@小齐哥", 500))],
+        quota=quota,
+    )
+    mon.tick()
+    mon.tick()
+    assert quota.calls == []
+
+
+def test_fullwidth_mention_gets_reply():
+    mon, _, chat, _ = make_monitor(
+        [frame(), frame(message_rows("＠小齐哥 测试", 500))]
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "测试")]
+
+
+def test_mention_is_stripped_before_chat():
+    mon, _, chat, _ = make_monitor(
+        [frame(), frame(message_rows("@小齐哥 测试", 500))]
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "测试")]
 
 
 def test_non_at_message_is_ignored():
@@ -155,7 +233,7 @@ def test_own_outgoing_message_is_ignored():
     mon, _, chat, sender = make_monitor(
         [
             frame(),
-            frame(message_rows("@dq抱特 测试", 500, direction="out")),
+            frame(message_rows("@小齐哥 测试", 500, direction="out")),
         ]
     )
     mon.tick()
@@ -174,7 +252,7 @@ def test_empty_ocr_skips_without_sending():
 def test_whitelist_mismatch_skips():
     bad_title = OcrRow("bot-test2 （2）", 697, 92, 163, 33)
     mon, _, chat, sender = make_monitor(
-        [frame(message_rows("@dq抱特 测试", 300), title=bad_title)]
+        [frame(message_rows("@小齐哥 测试", 300), title=bad_title)]
     )
     mon.tick()
     assert sender.sent == []
@@ -185,12 +263,12 @@ def test_message_arriving_during_generation_is_answered():
     first = frame(message_rows("hello", 300))
     second = frame(
         message_rows("hello", 300),
-        message_rows("@dq抱特 第一条", 500),
+        message_rows("@小齐哥 第一条", 500),
     )
     third = frame(
         message_rows("hello", 300),
-        message_rows("@dq抱特 第一条", 500),
-        message_rows("@dq抱特 第二条", 700),
+        message_rows("@小齐哥 第一条", 500),
+        message_rows("@小齐哥 第二条", 700),
     )
     mon, capture, chat, sender = make_monitor([first, second])
 
@@ -203,15 +281,15 @@ def test_message_arriving_during_generation_is_answered():
     mon.tick()
 
     assert [call[2] for call in chat.calls] == [
-        "@dq抱特 第一条",
-        "@dq抱特 第二条",
+        "第一条",
+        "第二条",
     ]
     assert sender.sent == ["你好呀", "你好呀"]
 
 
 def test_error_result_does_not_send():
     mon, _, chat, sender = make_monitor(
-        [frame(), frame(message_rows("@dq抱特 测试", 500))],
+        [frame(), frame(message_rows("@小齐哥 测试", 500))],
         reply=None,
         error="boom",
     )
@@ -241,7 +319,7 @@ def test_non_at_messages_are_logged():
 def test_reply_latency_and_send_are_logged():
     logger = RecordingLogger()
     mon, _, _, _ = make_monitor(
-        [frame(), frame(message_rows("@dq抱特 测试", 500))],
+        [frame(), frame(message_rows("@小齐哥 测试", 500))],
         logger=logger,
     )
     mon.tick()
@@ -249,3 +327,181 @@ def test_reply_latency_and_send_are_logged():
     text = str(logger.calls)
     assert "elapsed=" in text
     assert "send chunk" in text
+
+
+def test_collector_receives_non_at_and_at_messages():
+    collector = FakeCollector()
+    mon, _, _, _ = make_monitor(
+        [
+            frame(),
+            frame(
+                message_rows("hello", 300),
+                message_rows("@小齐哥 测试", 500),
+            ),
+        ],
+        collector=collector,
+    )
+    mon.tick()
+    mon.tick()
+    assert collector.appends == [
+        ("bot-test", "DustinQ", "hello"),
+        ("bot-test", "DustinQ", "@小齐哥 测试"),
+    ]
+
+
+def test_monitor_without_collector_still_ticks():
+    mon, _, chat, _ = make_monitor(
+        [frame(), frame(message_rows("@小齐哥 测试", 500))]
+    )
+    mon.tick()
+    mon.tick()
+    assert len(chat.calls) == 1
+
+
+def test_group_switch_resets_baseline():
+    other_title = OcrRow("family （2）", 697, 92, 163, 33)
+    mon, _, chat, sender = make_monitor(
+        [
+            frame(title=TITLE),
+            frame(
+                message_rows("@小齐哥 旧消息", 500),
+                title=other_title,
+            ),
+            frame(
+                message_rows("@小齐哥 旧消息", 500),
+                message_rows("@小齐哥 新消息", 700),
+                title=other_title,
+            ),
+        ],
+        env={"ALLOWED_GROUPS": "bot-test,family"},
+    )
+    mon.tick()
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [("family", "DustinQ", "新消息")]
+    assert sender.sent == ["你好呀"]
+
+
+def test_monitor_refreshes_stale_chat_and_processes_after_refresh():
+    refreshes = []
+    sidebar = [
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow("DustinQ：@小齐哥 新消息", 235, 178, 300, 31),
+    ]
+    old_frame = FakeImage(
+        [TITLE, *sidebar, *message_rows("hello", 300)]
+    )
+    refreshed_frame = FakeImage(
+        [
+            TITLE,
+            *sidebar,
+            *message_rows("hello", 300),
+            *message_rows("@小齐哥 新消息", 500),
+        ]
+    )
+    mon, _, chat, sender = make_monitor(
+        [old_frame, refreshed_frame],
+        refresh_chat=lambda: refreshes.append(1),
+    )
+    mon.tick()
+    assert refreshes == [1]
+    assert chat.calls == []
+    mon.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "新消息")]
+    assert sender.sent == ["你好呀"]
+
+
+def test_collector_failure_does_not_block_reply():
+    mon, _, chat, sender = make_monitor(
+        [frame(), frame(message_rows("@小齐哥 测试", 500))],
+        collector=FailingCollector(),
+    )
+    mon.tick()
+    mon.tick()
+    assert len(chat.calls) == 1
+    assert sender.sent == ["你好呀"]
+
+
+def test_long_reply_quotes_only_first_chunk():
+    mon, _, _, sender = make_monitor(
+        [frame(), frame(message_rows("@小齐哥 测试", 500))],
+        reply="长" * 900,
+    )
+    mon.tick()
+    mon.tick()
+    assert len(sender.sent) == 2
+    assert sender.quotes[0] is not None
+    assert sender.quotes[0].sender == "DustinQ"
+    assert sender.quotes[0].text == "@小齐哥 测试"
+    assert sender.quotes[1] is None
+
+
+def test_quote_mode_off_disables_quote():
+    mon, _, _, sender = make_monitor(
+        [frame(), frame(message_rows("@小齐哥 测试", 500))],
+        env={"QUOTE_MODE": "off"},
+    )
+    mon.tick()
+    mon.tick()
+    assert sender.quotes == [None]
+
+
+def test_quota_blocks_extra_messages_and_sends_notice_once():
+    quota = FakeQuota(
+        [
+            QuotaDecision(True, False, 1, 1, False),
+            QuotaDecision(False, False, 2, 1, True),
+            QuotaDecision(False, False, 3, 1, False),
+        ]
+    )
+    mon, _, chat, sender = make_monitor(
+        [
+            frame(),
+            frame(
+                message_rows("@小齐哥 一", 300),
+                message_rows("@小齐哥 二", 500),
+                message_rows("@小齐哥 三", 700),
+            ),
+        ],
+        quota=quota,
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "一")]
+    assert sender.sent == [QUOTA_NOTICE, "你好呀"]
+    assert sender.quotes[0] is not None
+    assert sender.quotes[0].text == "@小齐哥 二"
+    assert [call[1] for call in quota.calls] == ["DustinQ"] * 3
+
+
+def test_primary_user_not_limited(tmp_path):
+    quota = QuotaStore(
+        str(tmp_path / "quota.json"), 1, ["DustinQ"]
+    )
+    mon, _, chat, _ = make_monitor(
+        [
+            frame(),
+            frame(
+                message_rows("@小齐哥 一", 300),
+                message_rows("@小齐哥 二", 500),
+                message_rows("@小齐哥 三", 700),
+            ),
+        ],
+        quota=quota,
+    )
+    mon.tick()
+    mon.tick()
+    assert len(chat.calls) == 3
+
+
+def test_quota_notice_disabled_sends_nothing():
+    quota = FakeQuota([QuotaDecision(False, False, 2, 1, True)])
+    mon, _, chat, sender = make_monitor(
+        [frame(), frame(message_rows("@小齐哥 一", 300))],
+        quota=quota,
+        env={"QUOTA_NOTICE_ENABLED": "false"},
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == []
+    assert sender.sent == []

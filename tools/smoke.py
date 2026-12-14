@@ -34,8 +34,12 @@ def main() -> int:
         print("已发送" if ok else "发送失败")
         return 0 if ok else 1
 
-    build_monitor(config, logger).tick()
-    print("完成一次轮询（首次运行只建立基线，不发送）")
+    monitor, _ = build_monitor(config, logger)
+    monitor.tick()
+    print(
+        "完成一次轮询（首次运行只建立基线，不发送；"
+        "若机器人正在运行，请勿同时执行本工具）"
+    )
     return 0
 
 

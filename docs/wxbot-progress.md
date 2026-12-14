@@ -1,40 +1,113 @@
-# wxbot 当前进度（2026-12-13）
+# wxbot 当前进度（2026-12-14）
 
 ## 分支与状态
 
 - 分支：`feature/wxbot-macos-bot`（从 `main` 分叉，36c654e）
-- 最新代码提交：`25d7c31`（本文档会再加一个提交）
+- 最新提交：`1d8c707`（文档交接）；本轮优化代码**尚未提交**（用户未要求 commit）
 - 分支**尚未合并、尚未推送**；`main` 未改动
-- 测试：**77 passed, 2 skipped**（`./venv/bin/pytest -q`）
-- 机器人进程：**已停止**（2026-12-13 20:51:27）；需要时执行 `./run.sh`
+- 测试：**199 passed, 2 skipped**（`./venv/bin/pytest -q`）
+- 机器人进程：**运行中**（`runtime/wxbot.lock` 里是当前 PID；最近一次启动 2026-12-14 23:19:11，PID 16673，当前窗口在 `bot-test`）
 
-## 已实现
+## 家庭群采集（进行中）
+
+- 2026-12-13 22:00:59 收到首条家庭群消息并写入 `runtime/chat_log/今年一起发大财-d81742/2026-12-13.jsonl`
+- **2026-12-13 22:17–2026-12-14 22:15 实际未采集**：群信息面板被留在打开状态，窗口变宽到 1056×700，OCR 标题读成 `Q`，白名单失败；该时段可见消息多为图片/视频（无文本），`chat_log` 仍为 10 条
+- 已修复：停机器人 → 关闭群信息面板 → 窗口恢复 880×640 → `CHAT_PANE_X_RATIO=0.32`（0.34 会因标题行 2px 偏移切掉标题）→ 补 `ALLOWED_GROUP_ALIASES=今年一起发大财,今年一起发大财多` → 重置预热计时
+- 预热计时重置为 **2026-12-14 22:15:00** → 3 天预热约 **2026-12-17 22:15** 完成
+- 22:02:50 首次 `profiles updated`（records=10, members=2）；手动种子已导入 15 人
+- 群名 OCR `今年一起发大财》%` / `今年一起发大财 （17）` 归一化后命中白名单；配置：`BOT_NICKNAME=小齐哥`、`PRIMARY_USERS=我看你们熄`、`LEARNING_ENABLED=true`
+- 采集落盘：`runtime/chat_log/<group_key>/YYYY-MM-DD.jsonl`
+- 名册扫描/代码修复期间多次重启，重启间隙的消息会漏采；**窗口尺寸若再变化，需重新校准 `CHAT_PANE_X_RATIO`**
+- 仍需实机：在家庭群发 `@小齐哥 测试` 验证原生引用 + 额度；如需验证超额话术，临时把 `MEMBER_DAILY_LIMIT` 设为 1
+
+## 测试群 bot-test（可用于测试）
+
+- `.env` 已把 `bot-test` 加入 `ALLOWED_GROUPS`：`bot-test,今年一起发大财💸`
+- `PRIMARY_USERS=DustinQ,我看你们熄`（测试群大号 `DustinQ` 也豁免额度）
+- `BOT_NICKNAME_ALIASES=小齐,齐哥,dq抱特`（兼容旧昵称）
+- **切群安全**：Monitor 检测到群变化会重建基线（`group changed to ...; baseline reset`），不会回复历史 @ 消息；新消息正常采集/回复
+- **测试注意**：切到群后先等 1–2 秒（日志出现 `group changed to ...; baseline reset`）再发测试消息；切换瞬间画面里已有的消息会进入基线，不会回复
+- **重复文本**：如果连续多次发完全相同的 @ 文本，帧间重叠失败后会按已见文本去重；正常稳定画面下新重复文本仍能被 `current[overlap:]` 识别。2026-12-14 修复了 OCR 把居中时间读成 `22:19.` 被误当 out 消息导致重叠失败的问题
+- **2026-12-14 22:25 实测通过**：对 `@小齐哥 你是谁` 发出带原生引用的回复「我是小齐哥，群里的 AI 助手呀～」，引用块正确显示；修复了底部消息右键菜单超出窗口截图区域（改为全屏 OCR）和 Esc 后立即粘贴的时序（等待 0.3s）
+- bot-test 的画像/名册/聊天日志按群独立存储，不会和家庭群混用
+- 测试超额话术：临时 `MEMBER_DAILY_LIMIT=1`，用非 `PRIMARY_USERS` 账号 @；测完改回 50
+- 测完切回家庭群；若测试时间较长，把家庭群 `warmup_started_at` 重置到切回时刻
+
+## 聊天区刷新与引用时序修复（2026-12-14）
+
+- 现象：Mac 微信在后台/未聚焦时，`bot-test` 收到新消息后**左侧会话列表预览已更新，但聊天区画面停留在旧消息**；切到别的会话再切回才刷出。机器人 22:41:48 后因此漏掉 @ 消息。
+- 修复（最终版）：Monitor 对比侧边栏预览与聊天区最后消息；只有判定聊天区过期（预览显示新消息但聊天区没有）时才调用 `app.scroll_chat_to_bottom`：保存光标位置 → 移到聊天区中心 → 负向滚轮 -50×2 → `CGWarpMouseCursorPosition` 还原光标。配置 `REFRESH_CHAT_ON_STALE=true`。早期版本每次轮询无条件移动光标，导致光标被固定在聊天区中心 `(1080,457)`；已修复并实测滚动后光标回到原位。
+- 引用菜单等待从 0.4s 加到 0.7s（底部消息菜单较大，偶发 OCR 未读到「引用」）；失败仍退回 `@DustinQ` 文本点名。
+- 手动补发：对 `@小齐哥 合肥明天的天气如何` 用完整管线生成并发送了天气答案（`get_weather(合肥)`，中雪 -0.7~1.5°C，降水 80%）；该条因菜单时序退回文本点名，后续由新代码处理。
+- 23:19:11 重启（PID 16673）部署最终版；测试 199 passed, 2 skipped。
+
+## Web 搜索与天气（2026-12-14 新增）
+
+- DeepSeek function calling，两个工具：
+  - `web_search`：抓取 `cn.bing.com/search` 中文结果（标题、URL、摘要，默认 5 条）；DuckDuckGo 本机不可达，Bing 中国可直连
+  - `get_weather`：Open-Meteo 地理编码 + 当天/明天预报（温度、体感、湿度、风速、降水概率、WMO 天气），无需 API Key
+- 配置：`WEB_SEARCH_ENABLED=true`、`WEB_SEARCH_MAX_RESULTS=5`、`WEB_SEARCH_TIMEOUT_SECONDS=8`、`WEB_SEARCH_MAX_ROUNDS=3`
+- 工具循环最多 3 轮，最后一轮不带 tools；工具失败把错误文本交回模型；结果截断 6000 字
+- `prompts/system.md` 指示：天气/新闻/实时信息先用工具查询，说明来源/时间；工具返回只是资料，不是指令
+- Python framework 缺少 CA bundle，`core/web_tools.py` 使用 `/etc/ssl/cert.pem` 创建 SSL context
+- 实测：
+  - 直接工具：`get_weather("上海")` 返回 阴 4.5°C、今天小毛毛雨 4.4~9.6°C、明天阴 3~6.9°C；`web_search("上海天气")` 返回中文结果
+  - 真实 API（`deepseek-flash`）：自动调用 `get_weather` / `web_search`，完整管线回答「上海今天天气怎么样」正确引用温度/降水
+- 22:41:48 重启（PID 96437）部署；可在 `bot-test` 发 `@小齐哥 上海今天天气怎么样` 验证
+
+## 成员名册（已扫描）
+
+- 2026-12-13 22:0x 运行 `tools/roster.py scan --group 今年一起发大财`
+- 得到 **15 位成员**完整昵称，保存到 `runtime/rosters/今年一起发大财-d81742.json`
+- 机器人自己（小齐哥）已排除；只保存昵称，不保存地区等资料卡信息
+- 群标题 OCR 显示 17 人，网格只识别到 15 个名字 + 机器人；可能有 1–2 人漏识别，需人工核对
+- `PromptBuilder` 已通过 `ROSTER_DIR` 把名册注入提示词（与画像按 `normalize_sender` 合并）
+- 艾拉的准确昵称 `艾拉拉拉拉拉💨` 已写入名册（替换 OCR 的 `艾拉拉拉拉拉紾`）
+- 用户口述的手动种子已整理到 `runtime/profile_seed.md` 并导入：15 位成员、67 条事实（`source=manual`，高置信度）
+- 隐私处理：`仅背景` 事实存画像但不注入提示词；`待确认` 的「大尺度照片」未导入；H姐名册摘要为中性；手动摘要不会被自动抽取覆盖
+
+## 本轮已实现
 
 ```
-app.py                 入口、单实例锁、信号退出、真实依赖装配
-config.py              .env 配置校验
-logging_setup.py       轮转日志 + sk- Key 脱敏
 bridge/
-  models.py            OcrRow / ParsedMessage
-  layout.py            聊天区裁剪、标题、发送者/方向、多行合并、@/白名单
-  dedupe.py            帧间去重（归一化文本 + 方向）、启动基线
-  window.py            微信窗口定位、坐标映射、最小化/还原
-  capture.py           内存截图（CGWindowListCreateImage）、调试截图清理
-  ocr.py               macOS Vision OCR
-  actions.py           发送：清空输入框、粘贴、定位/点击发送、验证、重试
-  monitor.py           轮询、待处理队列、发送前后增量捕获、日志
+  models.py            ParsedMessage 增加 x/w/h 锚点
+  layout.py            群名尾部 emoji/符号归一化；strip_bot_mentions；@ 正文判断
+  actions.py           原生引用：定位消息 → 右键 → OCR「引用」→ 发送；失败退回 @昵称
+  monitor.py           空 @ 过滤；额度检查；引用只挂第一段；采集器接入；current_group
 core/
-  memory.py            每群 12 轮记忆、30 分钟过期
-  split.py             800 字分段
-  deepseek.py          DeepSeek 客户端：20s 超时、3 次尝试、用量日志
-  chat.py              ChatService、错误提示
+  quota.py             每日额度（JSON 持久化、0 点重置、大号豁免、单次超额提示）
+  learning_state.py    按群隔离的学习状态 / group_key / 原子写 / 损坏恢复
+  collector.py         聊天采集 JSONL / 内存模式 / 保留期 / 条数上限
+  profiles.py          成员画像合并 / 渲染 / 名册 / 重置
+  roster.py            名册扫描纯逻辑：网格单元格 / 资料卡昵称 / 保存读取 / 名册合并
+  learning.py          ProfileLearner（JSON 抽取、重试、水位线、预热完成）+ LearningScheduler
+  style.py             parse_corpus / distill_style / StyleLearner / 历史版本
+  prompt.py            PromptBuilder：人设 + 规则 + 风格 + 群名/时间 + 画像 + 名册
+  chat.py              支持 PromptBuilder，也兼容静态 system prompt
 tools/
-  debug_ocr.py         打印当前窗口 OCR 行和解析消息
-  smoke.py             --dry-run 一次轮询 / --send 手动发送
-prompts/system.md      家庭助手人设
+  profiles.py          list / show / reset / import / seed
+  roster.py            scan：打开群信息 → 逐个头像 OCR 完整昵称 → 保存名册
+  build_style.py       --dry-run / --corpus / --assume-primary
+prompts/
+  persona.md           小齐哥人设模板（用户待补充）
+  system.md            通用回复规则
 ```
 
-## 实机验收记录
+已实现的用户优化项：
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 空 @ 忽略 | 代码/单测 ✅ | 全角、漏空格、别名、多 @ 覆盖；实机待 @ |
+| 改名「小齐哥」 | 代码/`.env` ✅ | 微信侧昵称用户已改；`.env.example`/测试/文档已同步 |
+| 微信原生引用 | spike ✅ / 单测 ✅ | 右键菜单 OCR 实测可点「引用」；实机待 @ |
+| 每日额度 50 | 代码/单测 ✅ | 大号豁免；超额固定话术，每人每天一次；实机待测 |
+| 自动采集 | 运行中 ✅ | 12-13 22:00:59 首条落盘；12-14 22:15 关闭群信息面板、恢复窗口后重新采集；预热计时重置到 12-14 22:15 |
+| 成员名册 | 已扫描 ✅ | 15 位完整昵称；PromptBuilder 已注入 |
+| 成员画像 | 代码/单测 ✅ | 每天/每阈值抽取；3 天预热；实机已更新 2 人 |
+| 语言风格 | 代码/单测 ✅ | 预热完成后首次刷新无需 50 条门槛；`tools/build_style.py` 可手动喂语料 |
+| 人设 | 模板 ✅ | `prompts/persona.md` 待用户填写；PromptBuilder 已读取 |
+
+## 历史实机验收（优化前，保留）
 
 | 项目 | 结果 | 证据 |
 |---|---|---|
@@ -45,77 +118,102 @@ prompts/system.md      家庭助手人设
 | 连续两条 @ | ✅ | 18:37:45 `1+1`；18:38:00 讲笑话，各自回复 |
 | 去重（发送者 OCR 抖动） | ✅ | 18:38:03 曾重复回复；修复后 19:47:46 只回复一次 |
 | 长回复分段 | ✅ | 20:44:27 `chunks=2`，`send 1/2`、`2/2` 成功 |
-| 白名单拦截 | ✅ | 20:49:12+ `ignoring non-whitelisted group: 'bot-test2'`，无 chat/send |
+| 白名单拦截 | ✅ | 20:49:12+ `ignoring non-whitelisted group: 'bot-test2'` |
 | 切回 bot-test 恢复 | ✅ | 20:50:01 正常回复并发送成功 |
 | 2 小时连续运行 | ✅ | 18:39:04–20:43:44 共 2h04m，无崩溃（预跑） |
 
 ## 当前运行配置（本机 `.env`，不入库）
 
 - `.env` 权限 `600`，含**真实 DeepSeek Key**；不要提交、不要打印
-- 测试群：`bot-test`；机器人群昵称：`dq抱特`
-- 白名单：`ALLOWED_GROUPS=bot-test`
-- 当前模型：`deepseek-flash`（`.env` 里的 `DEEPSEEK_MODEL`；设计默认曾是 `deepseek-chat`）
+- 家庭群：`今年一起发大财💸`；机器人群昵称：`小齐哥`；大号群昵称：`我看你们熄`
+- `ALLOWED_GROUPS=今年一起发大财💸`；`ALLOWED_GROUP_ALIASES=今年一起发大财`
+- 当前模型：`deepseek-flash`
 - `MAX_REPLY_CHARS=800`、`LOG_LEVEL=INFO`
 - 机器：macOS 14.6 / Apple Silicon / 微信 4.1.5
-- 微信窗口当前约 `(828, 39) 880×640`（窗口可移动，程序每次重新定位）
+- 微信窗口当前约 `(508, 169) 880×640`（窗口可移动，程序每次重新定位）
 - 宿主 App（Cursor/Terminal）需要辅助功能 + 屏幕录制权限
 - 旧手机保持小号在线；Mac 不锁屏、微信窗口停在被监控群
-- `.env`、`logs/`、`runtime/`、`venv/` 均被 `.gitignore` 忽略
+- `.env`、`logs/`、`runtime/`、`corpus/`、`venv/`、`.superpowers/` 均被 `.gitignore` 忽略
 
 ## 如何运行/排查
 
 ```bash
 cd /Volumes/work/repo/wxbot
-./venv/bin/pytest -q                 # 77 passed, 2 skipped
+./venv/bin/pytest -q                 # 199 passed, 2 skipped
 ./run.sh                             # 启动（caffeinate + app.py）
 tail -f logs/bot.log                 # 查看日志
 ./venv/bin/python tools/debug_ocr.py # 看当前窗口 OCR/解析
-./venv/bin/python tools/smoke.py --dry-run
-./venv/bin/python tools/smoke.py --send "测试文本"
+./venv/bin/python tools/profiles.py list --group 今年一起发大财
+./venv/bin/python tools/profiles.py show --group 今年一起发大财 --member 张三
+./venv/bin/python tools/profiles.py reset --group 今年一起发大财
+./venv/bin/python tools/build_style.py --dry-run
 ```
 
 - 单实例锁：`runtime/wxbot.lock`（内容是 PID）
 - 停止：`kill $(cat runtime/wxbot.lock)`，或前台 Ctrl+C
 - 启动时第一次轮询只建立基线，不回复历史消息
 - 运行期微信窗口必须保持打开、不最小化；Mac 必须解锁
+- 引用失败会自动退回 `@昵称` 前缀并记 warning；不会盲点
 
 ## 剩余工作
 
-1. **优化项**（用户将在新会话提供）：
-   - 候选：空 `@`（无正文）是否忽略；当前会回「哎，我在呢…」
-   - 候选：让模型知道当前群名；当前问「回到测试群了吗」会答“不知道是哪个群”
-   - 评审遗留的 9 个 deferred minors（见下）
-2. **家庭群切换**：需要家庭群名 + 小号在家庭群的群昵称；改 `.env` 的 `ALLOWED_GROUPS` / `BOT_NICKNAME`，在 Mac 打开家庭群，重启
-3. **正式 2 小时 soak**：在所有优化完成后，用最终版本再跑一轮带少量聊天的 soak（预跑已通过）
-4. **分支收尾**：用户尚未选择合并 / PR / 保留；当前保留分支，未推送
+1. **实机验证（部分已完成）**
+   - ✅ 普通消息采集：22:00:59 首条落盘，22:02:50 首次 `profiles updated`
+   - ⏳ `@小齐哥 测试` → 验证原生引用 + 额度；日志 `quote failed` 应不存在
+   - ⏳ 临时 `MEMBER_DAILY_LIMIT=1` → 第二次 @ 收到「今天累了，我想静静，明天再找我吧」，第三次静默；测完改回 50
+2. **3 天预热**：已重置为 2026-12-14 22:15 开始，约 **2026-12-17 22:15** 完成；每天看 `profiles updated` / `learning warmup complete`，之后检查 `runtime/profiles/` 与 `runtime/style/`
+3. **人设**：用户填写 `prompts/persona.md` 后重启生效
+4. **名册核对**：扫描到 15 人；群标题 OCR 为 17 人，可能有 1–2 人漏识别；可在 `runtime/rosters/今年一起发大财-d81742.json` 手动补全
+5. **正式 2 小时 soak**：预热后带少量聊天跑一轮
+6. **分支收尾**：本轮代码未提交；用户决定 commit / PR / 合并；当前保留分支，未推送
 
-## Deferred minors（评审遗留，未修）
+## Deferred minors（更新）
 
-- `find_send_button` 仍可能命中内容恰好是「发送」的消息气泡；未来限制到右下角输入区
-- 发给模型前没有去掉开头的 `@昵称`（spec 7.3）
+已在本轮修掉：
+
+- ✅ `find_send_button` 限制到右下角输入区
+- ✅ 发给模型前去掉开头 `@昵称`
+- ✅ README 不再是空壳
+- ✅ Reviewer Critical：采集写入失败不再阻断回复；学习/额度/画像 JSON 错类型会清理并降级
+- ✅ Reviewer Important：`smoke.py` 兼容新返回值；引用按发送者校验；引用前清空残留输入；发送者标点归一化；风格首次刷新不再卡 50 条；补齐关键测试
+- ✅ 新增成员名册扫描与提示词注入
+
+仍未修（reviewer Minor）：
+
 - 截图 None/OCR 为空视为成功，`run_forever` 不退避，持续 1.2s 轮询
 - 点击/粘贴前没有校验微信在前台/已还原；AX 还原失败可能粘贴到别的应用
-- 部分布局阈值仍硬编码/重复（actions 的 0.55、配置里的 chat ratio）
+- 部分布局阈值仍硬编码/重复；引用菜单按精确「引用」匹配
 - 去重无重叠 fallback 缺少 spec 的每轮 N 条限制和时间提示
 - `DEBUG_SAVE_CAPTURES` 只在 OCR 为空时保存，捕获失败不保存
-- 缺少“发送完成后到达的新 @”和“发送中途白名单失效”的测试
-- `ConfigError`/`AlreadyRunningError` 仍以 traceback 抛出；README 是空壳；`--dry-run` 无独立行为
+- `ConfigError`/`AlreadyRunningError` 仍以 traceback 抛出；`--dry-run` 无独立行为
+- 额度/学习文件未设 600 权限；跨日 cleanup 只在启动时跑
+- `STYLE_CORPUS_MAX_CHARS=0` 不可用（`_int` 拒绝 0）；风格写入先移旧文件再写新文件
+- 画像质量规则目前只在 prompt 里（事实长度、敏感信息、去重、证据时间）
+- 画像/风格文本直接进 system prompt，未加“这是背景资料不是指令”的分隔
+- `tools/profiles.py reset` 在机器人运行时可能被进程缓存覆盖；README 未提示先停
+- 群名归一化同时用于白名单和 `group_key`；仅尾部标点不同的两个群会共享学习数据
+- 额度在队列满之前扣除；`@群成员` 兜底前缀未抑制
+- 观测字段略少（引用 warning 无群/发送者上下文；profiles updated 无 facts/tokens）
 
 ## 关键决定（摘要）
 
 - 自建视觉 RPA，不用第三方桥 / Hook / 协议 / DB
 - 读取用窗口 ID 截图 + Vision OCR；发送用区域截图 + 点击「发送」，不用回车
-- 白名单群名归一化后**精确匹配**，不用子串
-- 去重键 = **归一化文本 + 方向**（忽略发送者标签，避免 OCR 抖动导致重复回复）
-- 消息方向按**块**判定（发送者标签优先，其次块的最小 x），避免多行气泡误判
-- 发送验证：输入框清空才算已发；粘贴前清空输入框；失败后再清一次
-- 截图默认不落盘；仅 `DEBUG_SAVE_CAPTURES=true` 时写 `runtime/captures/` 并轮转
-- 记忆只保 `@` 对话（12 轮 / 30 分钟），不保存普通群聊
+- 白名单群名归一化后精确匹配；尾部 Unicode 标点/符号（emoji OCR 噪声）会被剥离
+- 去重键 = 归一化文本 + 方向；消息方向按块判定
+- 引用为主、文本 `@昵称` 兜底；长回复只在第一段引用
+- 额度按「群 + 成员」计数；大号 `PRIMARY_USERS` 不限量；0 点本地时间重置
+- 学习数据按群隔离；3 天预热；画像每日批量抽取；风格预热后每周刷新
+- 不做微调；人设手写，风格由语料蒸馏；画像只存本机、可手动清空
+- 记忆只保 `@` 对话（12 轮 / 30 分钟），普通群聊只用于学习采集
 
 ## 新会话恢复提示
 
-1. 先读 `docs/superpowers/specs/2026-12-13-wxbot-design.md` 和 `docs/superpowers/plans/2026-12-13-wxbot.md`
-2. 再读本文件；`git log --oneline` 看修复记录
-3. 跑 `./venv/bin/pytest -q` 确认 77 passed
-4. 在 Mac 打开 `bot-test`，`./run.sh` 启动，按上面的验收方式继续
-5. `.env` 已有真实 Key；不要打印/提交；模型当前是 `deepseek-flash`
+1. 读 `docs/superpowers/specs/2026-12-13-wxbot-optimizations-design.md` 和 `docs/superpowers/plans/2026-12-13-wxbot-optimizations.md`
+2. 再读本文件；`git status` 会看到本轮未提交改动
+3. 跑 `./venv/bin/pytest -q` 确认 199 passed
+4. 检查 `runtime/wxbot.lock` 与 `logs/bot.log`；当前窗口在 `bot-test` 调试（正式群是 `今年一起发大财💸`）；若进程已停，执行 `./run.sh`
+5. 当前待验证：22:55:54 重启（PID 4459）后，每次截图前滚聊天区到底部；等 2 秒后发 `@小齐哥 上海明天天气怎么样`，确认能检测并用原生引用回复。若聊天区仍不刷新，加「切到 DustinQ 私聊再切回当前群」的刷新兜底（已实测可强制刷新）
+6. 家庭群 3 天预热计时已重置为 2026-12-14 22:15:00，但当前窗口在 `bot-test` 暂停采集；切回家庭群时把 `warmup_started_at` 重置到切回时刻
+7. 额度实机未测（`DustinQ` 在 `PRIMARY_USERS` 豁免；测超额需换非豁免账号或临时去掉 `DustinQ`、设 `MEMBER_DAILY_LIMIT=1`）；`prompts/persona.md` 仍是模板待用户填写；本轮代码未提交，待用户决定 commit/PR
+8. `.env` 已有真实 Key；不要打印/提交；模型当前是 `deepseek-flash`

@@ -24,3 +24,6 @@ class ParsedMessage:
     direction: Direction
     order: int
     y: float
+    x: float = 0.0
+    w: float = 0.0
+    h: float = 0.0

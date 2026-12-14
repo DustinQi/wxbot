@@ -165,3 +165,82 @@ def test_logs_model_and_usage():
     text = str(logger.calls)
     assert "deepseek-chat" in text
     assert "usage" in text.lower()
+
+
+class FakeToolFunction:
+    def __init__(self, name, arguments):
+        self.name = name
+        self.arguments = arguments
+
+
+class FakeToolCall:
+    def __init__(self, call_id, name, arguments):
+        self.id = call_id
+        self.function = FakeToolFunction(name, arguments)
+
+
+class FakeToolMessage:
+    def __init__(self, content, tool_calls):
+        self.content = content
+        self.tool_calls = tool_calls
+
+
+class FakeToolChoice:
+    def __init__(self, message):
+        self.message = message
+
+
+class FakeToolResponse:
+    def __init__(self, message):
+        self.choices = [FakeToolChoice(message)]
+        self.usage = FakeUsage()
+
+
+def test_tool_call_loop_returns_final_content():
+    call = FakeToolCall("call_1", "web_search", '{"query": "上海天气"}')
+    first = FakeToolResponse(FakeToolMessage(None, [call]))
+    second = FakeResponse("上海今天 4.5°C，阴。")
+    factory = FakeFactory([first, second])
+    executed = []
+
+    def executor(name, arguments):
+        executed.append((name, arguments))
+        return "1. 上海天气预报\nhttps://example.com/weather\n上海今天阴"
+
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-chat",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+        tool_executor=executor,
+    )
+    assert client.reply(MESSAGES) == "上海今天 4.5°C，阴。"
+    assert executed == [("web_search", {"query": "上海天气"})]
+    calls = factory.client.chat.completions.calls
+    assert calls[0]["tools"] is not None
+    assert calls[0]["tool_choice"] == "auto"
+    assert calls[1]["messages"][-1]["role"] == "tool"
+    assert "上海天气预报" in calls[1]["messages"][-1]["content"]
+
+
+def test_tool_failure_is_reported_back_to_model():
+    call = FakeToolCall("call_1", "get_weather", '{"city": "上海"}')
+    first = FakeToolResponse(FakeToolMessage(None, [call]))
+    second = FakeResponse("天气查询暂时失败。")
+    factory = FakeFactory([first, second])
+
+    def executor(name, arguments):
+        raise RuntimeError("boom")
+
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-chat",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+        tool_executor=executor,
+    )
+    assert client.reply(MESSAGES) == "天气查询暂时失败。"
+    tool_message = factory.client.chat.completions.calls[1]["messages"][-1]
+    assert "工具执行失败" in tool_message["content"]

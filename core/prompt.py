@@ -1,0 +1,81 @@
+from __future__ import annotations
+
+from collections.abc import Callable
+from datetime import datetime
+
+from core.profiles import ProfileStore
+
+
+class PromptBuilder:
+    def __init__(
+        self,
+        persona: str,
+        base_rules: str,
+        style_provider: Callable[[str], str],
+        profile_store: ProfileStore,
+        clock: Callable[[], datetime] = datetime.now,
+        max_chars: int = 3000,
+        roster_provider: Callable[[str], str] | None = None,
+    ) -> None:
+        self._persona = persona or ""
+        self._base_rules = base_rules or ""
+        self._style_provider = style_provider
+        self._profile_store = profile_store
+        self._clock = clock
+        self._max_chars = max(1, max_chars)
+        self._roster_provider = roster_provider
+
+    @staticmethod
+    def _join(parts: list[str]) -> str:
+        return "\n\n".join(
+            part.strip() for part in parts if part and part.strip()
+        )
+
+    def build(self, group: str, sender: str) -> str:
+        now = self._clock()
+        style = (self._style_provider(group) or "").strip()
+        profile = self._profile_store.render_context(group, sender)
+        if self._roster_provider is not None:
+            roster = self._roster_provider(group) or ""
+        else:
+            roster = self._profile_store.roster(group)
+
+        scene = f"当前群：{group}\n当前时间：{now:%Y-%m-%d %H:%M}"
+        style_section = f"说话风格：\n{style}" if style else ""
+        if profile:
+            profile_section = f"提问者资料：\n{profile}"
+        else:
+            profile_section = (
+                f"提问者资料：暂无 {sender} 的记录，不要编造。"
+            )
+        roster_section = f"群成员：\n{roster}" if roster else ""
+        boundaries = (
+            "行为边界：\n"
+            "- 你是小齐哥，不冒充大号本人。\n"
+            "- 不编造未记录的信息；不确定就说不确定。\n"
+            "- 不泄露画像或学习数据。\n"
+            "- 回答简洁、口语化，不用 Markdown。"
+        )
+
+        parts = [
+            self._persona,
+            self._base_rules,
+            scene,
+            style_section,
+            profile_section,
+            roster_section,
+            boundaries,
+        ]
+        text = self._join(parts)
+
+        if len(text) > self._max_chars and roster_section:
+            parts.remove(roster_section)
+            text = self._join(parts)
+
+        if len(text) > self._max_chars and profile:
+            short = profile.split("\n")[0]
+            index = parts.index(profile_section)
+            parts[index] = f"提问者资料：\n{short}"
+            text = self._join(parts)
+
+        return text[: self._max_chars]

@@ -4,8 +4,9 @@ from config import ConfigError, load_config
 
 BASE = {
     "DEEPSEEK_API_KEY": "sk-test",
-    "BOT_NICKNAME": "dq抱特",
+    "BOT_NICKNAME": "小齐哥",
     "ALLOWED_GROUPS": "bot-test",
+    "PRIMARY_USERS": "DustinQ",
 }
 
 
@@ -16,6 +17,84 @@ def test_load_config_defaults():
     assert cfg.max_history_rounds == 12
     assert cfg.poll_interval_seconds == 1.2
     assert cfg.max_pending_messages == 10
+
+
+def test_learning_config_defaults():
+    cfg = load_config(BASE)
+    assert cfg.learning_enabled is True
+    assert cfg.learning_store_chat_log is True
+    assert cfg.chat_log_dir == "runtime/chat_log"
+    assert cfg.learning_retention_days == 180
+    assert cfg.learning_max_messages == 200000
+    assert cfg.learning_excluded_members == ()
+
+
+def test_quote_config_defaults():
+    cfg = load_config(BASE)
+    assert cfg.quote_mode == "native"
+    assert cfg.quote_fallback_mention is True
+
+
+def test_invalid_quote_mode_raises():
+    with pytest.raises(ConfigError):
+        load_config({**BASE, "QUOTE_MODE": "bogus"})
+
+
+def test_quota_config_defaults():
+    cfg = load_config(BASE)
+    assert cfg.primary_users == ("DustinQ",)
+    assert cfg.member_daily_limit == 50
+    assert cfg.quota_notice_enabled is True
+    assert cfg.quota_file == "runtime/quota.json"
+
+
+def test_missing_primary_users_raises():
+    env = {key: value for key, value in BASE.items() if key != "PRIMARY_USERS"}
+    with pytest.raises(ConfigError):
+        load_config(env)
+
+
+def test_profile_config_defaults():
+    cfg = load_config(BASE)
+    assert cfg.learning_warmup_days == 3
+    assert cfg.profile_refresh_hours == 24
+    assert cfg.profile_batch_messages == 200
+    assert cfg.profile_batch_chars == 40000
+    assert cfg.profile_max_facts == 50
+    assert cfg.profile_max_chars == 2000
+    assert cfg.profile_runs_per_day == 3
+    assert cfg.profile_dir == "runtime/profiles"
+    assert cfg.roster_dir == "runtime/rosters"
+
+
+def test_prompt_config_defaults():
+    cfg = load_config(BASE)
+    assert cfg.persona_path == "prompts/persona.md"
+    assert cfg.prompt_max_chars == 3000
+
+
+def test_style_config_defaults():
+    cfg = load_config(BASE)
+    assert cfg.style_enabled is True
+    assert cfg.style_corpus_dir == "corpus"
+    assert cfg.style_dir == "runtime/style"
+    assert cfg.style_refresh_days == 7
+    assert cfg.style_min_new_messages == 50
+    assert cfg.style_corpus_max_chars == 100000
+
+
+def test_learning_check_seconds_default():
+    cfg = load_config(BASE)
+    assert cfg.learning_check_seconds == 300
+
+
+def test_web_search_config_defaults():
+    cfg = load_config(BASE)
+    assert cfg.web_search_enabled is True
+    assert cfg.web_search_max_results == 5
+    assert cfg.web_search_timeout_seconds == 8
+    assert cfg.web_search_max_rounds == 3
+    assert cfg.refresh_chat_on_stale is True
 
 
 def test_lists_are_split_and_trimmed():

@@ -1,10 +1,16 @@
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
-from bridge.layout import INPUT_AREA_RATIO, normalize_text
+from bridge.layout import (
+    INPUT_AREA_RATIO,
+    TITLE_HEIGHT_RATIO,
+    normalize_sender,
+    normalize_text,
+)
 from bridge.models import OcrRow
 from bridge.window import WindowInfo, image_to_screen
 
@@ -23,12 +29,109 @@ class ActionDeps:
     sleep: Callable[[float], None]
     settle_s: float
     chat_pane_x_ratio: float
+    right_click: Callable[[float, float], None] = lambda x, y: None
+    press_escape: Callable[[], None] = lambda: None
+    quote_mode: str = "native"
+    quote_fallback_mention: bool = True
+    logger: logging.Logger | None = None
+    capture_screen: Callable[[], tuple[Any, float, float]] | None = None
 
 
-def find_send_button(rows: Sequence[OcrRow]) -> OcrRow | None:
+@dataclass(frozen=True)
+class QuoteTarget:
+    sender: str
+    text: str
+    y: float
+
+
+def find_quote_menu_item(rows: Sequence[OcrRow]) -> OcrRow | None:
     for row in rows:
-        if normalize_text(row.text) == "发送":
+        if normalize_text(row.text) == "引用":
             return row
+    return None
+
+
+def _text_matches(target: str, row_text: str) -> bool:
+    if target == row_text:
+        return True
+    if len(target) >= 4 and target in row_text:
+        return True
+    if len(row_text) >= 4 and row_text in target:
+        return True
+    return False
+
+
+def _sender_matches(
+    rows: Sequence[OcrRow], candidate: OcrRow, sender: str
+) -> bool:
+    target = normalize_sender(sender)
+    if not target or target == "群成员":
+        return True
+    for row in rows:
+        if not (0 < candidate.y - row.y <= 90):
+            continue
+        if abs(row.x - candidate.x) > 60:
+            continue
+        if normalize_sender(row.text) == target:
+            return True
+    return False
+
+
+def locate_quote_target(
+    rows: Sequence[OcrRow],
+    image_width: int,
+    image_height: int,
+    chat_pane_x_ratio: float,
+    target: QuoteTarget,
+) -> OcrRow | None:
+    chat_left = image_width * chat_pane_x_ratio
+    chat_width = image_width - chat_left
+    incoming_limit = chat_left + 0.55 * chat_width
+    top = image_height * TITLE_HEIGHT_RATIO
+    bottom = image_height * INPUT_AREA_RATIO
+    first_line = normalize_text(target.text.split("\n")[0])
+    if not first_line:
+        return None
+
+    best: OcrRow | None = None
+    best_distance: float | None = None
+    for row in rows:
+        row_text = normalize_text(row.text)
+        if not row_text:
+            continue
+        if row.y < top or row.y >= bottom:
+            continue
+        if row.x + row.w / 2 > incoming_limit:
+            continue
+        if not _text_matches(first_line, row_text):
+            continue
+        if not _sender_matches(rows, row, target.sender):
+            continue
+        distance = abs(row.y - target.y)
+        if best is None or best_distance is None or distance < best_distance:
+            best = row
+            best_distance = distance
+
+    if best is None or best_distance is None:
+        return None
+    if best_distance > 0.5 * image_height:
+        return None
+    return best
+
+
+def find_send_button(
+    rows: Sequence[OcrRow],
+    input_top: float | None = None,
+    min_x: float | None = None,
+) -> OcrRow | None:
+    for row in rows:
+        if normalize_text(row.text) != "发送":
+            continue
+        if input_top is not None and row.y < input_top:
+            continue
+        if min_x is not None and row.x + row.w / 2 < min_x:
+            continue
+        return row
     return None
 
 
@@ -121,34 +224,116 @@ class Sender:
     def __init__(self, deps: ActionDeps) -> None:
         self._deps = deps
 
-    def send_text(self, text: str) -> bool:
-        if not text.strip():
-            return False
+    def _warn(self, message: str) -> None:
+        if self._deps.logger is not None:
+            self._deps.logger.warning(message)
 
+    def _prepare_quote(self, window, quote: QuoteTarget) -> bool:
         deps = self._deps
-        window = deps.get_window()
-        if window is None:
+        image = deps.capture_region(window)
+        rows = deps.ocr(image)
+        width, height = deps.image_size(image)
+        target_row = locate_quote_target(
+            rows, width, height, deps.chat_pane_x_ratio, quote
+        )
+        if target_row is None:
+            self._warn("quote target not found; falling back")
             return False
 
-        deps.activate()
-        deps.ensure_unminimized(window)
-        deps.sleep(0.3)
+        target_x, target_y = image_to_screen(
+            window,
+            target_row.x + target_row.w / 2,
+            target_row.y + target_row.h / 2,
+            width,
+            height,
+        )
+        deps.right_click(target_x, target_y)
+        deps.sleep(0.7)
 
-        input_x, input_y = input_click_point(window)
-        deps.click(input_x, input_y)
-        deps.sleep(0.1)
-        deps.clear_input()
-        deps.sleep(0.05)
+        screen_capture = getattr(deps, "capture_screen", None)
+        screen_data = screen_capture() if screen_capture is not None else None
+        if screen_data is not None:
+            menu_image, screen_w, screen_h = screen_data
+            menu_rows = deps.ocr(menu_image)
+            menu_width, menu_height = deps.image_size(menu_image)
+            menu_item = find_quote_menu_item(menu_rows)
+            if menu_item is None:
+                deps.press_escape()
+                deps.sleep(0.3)
+                self._warn("quote menu item not found; falling back")
+                return False
+            menu_x = (
+                menu_item.x + menu_item.w / 2
+            ) * screen_w / menu_width
+            menu_y = (
+                menu_item.y + menu_item.h / 2
+            ) * screen_h / menu_height
+        else:
+            menu_image = deps.capture_region(window)
+            menu_rows = deps.ocr(menu_image)
+            menu_width, menu_height = deps.image_size(menu_image)
+            menu_item = find_quote_menu_item(menu_rows)
+            if menu_item is None:
+                deps.press_escape()
+                deps.sleep(0.3)
+                self._warn("quote menu item not found; falling back")
+                return False
+            menu_x, menu_y = image_to_screen(
+                window,
+                menu_item.x + menu_item.w / 2,
+                menu_item.y + menu_item.h / 2,
+                menu_width,
+                menu_height,
+            )
+        deps.click(menu_x, menu_y)
+        deps.sleep(0.5)
+
+        quote_image = deps.capture_region(window)
+        quote_rows = deps.ocr(quote_image)
+        quote_width, quote_height = deps.image_size(quote_image)
+        first_line = normalize_text(quote.text.split("\n")[0])
+        sender_key = normalize_sender(quote.sender)
+        quoted = any(
+            row.y > quote_height * INPUT_AREA_RATIO
+            and first_line
+            and first_line in normalize_text(row.text)
+            and (
+                not sender_key
+                or sender_key == "群成员"
+                or sender_key in normalize_sender(row.text)
+            )
+            for row in quote_rows
+        )
+        if not quoted:
+            deps.press_escape()
+            deps.sleep(0.3)
+            self._warn("quote block not confirmed; falling back")
+            return False
+        return True
+
+    def _send_prepared(self, text: str, quoted: bool, window) -> bool:
+        deps = self._deps
+        if not quoted:
+            input_x, input_y = input_click_point(window)
+            deps.click(input_x, input_y)
+            deps.sleep(0.1)
+            deps.clear_input()
+            deps.sleep(0.05)
         deps.paste(text)
         deps.sleep(0.2)
 
         image = deps.capture_region(window)
         rows = deps.ocr(image)
-        button = find_send_button(rows)
+        width, height = deps.image_size(image)
+        chat_left = width * deps.chat_pane_x_ratio
+        button = find_send_button(
+            rows,
+            input_top=height * INPUT_AREA_RATIO,
+            min_x=chat_left + 0.55 * (width - chat_left),
+        )
         if button is None:
             return False
 
-        width, height = deps.image_size(image)
         send_x, send_y = send_button_click_point(window, button, width, height)
         deps.click(send_x, send_y)
         deps.sleep(deps.settle_s)
@@ -179,3 +364,36 @@ class Sender:
         ):
             deps.clear_input()
         return False
+
+    def send_text(
+        self, text: str, quote: QuoteTarget | None = None
+    ) -> bool:
+        if not text.strip():
+            return False
+
+        deps = self._deps
+        window = deps.get_window()
+        if window is None:
+            return False
+
+        deps.activate()
+        deps.ensure_unminimized(window)
+        deps.sleep(0.3)
+
+        quoted = False
+        if quote is not None and deps.quote_mode == "native":
+            input_x, input_y = input_click_point(window)
+            deps.click(input_x, input_y)
+            deps.sleep(0.1)
+            deps.clear_input()
+            deps.sleep(0.05)
+            quoted = self._prepare_quote(window, quote)
+        if quote is not None and not quoted:
+            if deps.quote_mode == "text" or (
+                deps.quote_mode == "native" and deps.quote_fallback_mention
+            ):
+                sender = quote.sender.strip()
+                if sender:
+                    text = f"@{sender} {text}"
+
+        return self._send_prepared(text, quoted, window)

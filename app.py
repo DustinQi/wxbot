@@ -24,8 +24,17 @@ from bridge.ocr import recognize
 from bridge.window import WECHAT_BUNDLE_ID, find_wechat_window, set_minimized
 from config import Config, load_config
 from core.chat import ChatService
+from core.collector import ChatCollector
 from core.deepseek import DeepSeekClient
+from core.learning import LearningScheduler, ProfileLearner
+from core.learning_state import LearningState, group_key
 from core.memory import GroupMemory
+from core.profiles import ProfileStore
+from core.prompt import PromptBuilder
+from core.quota import QuotaStore
+from core.roster import load_roster, render_roster
+from core.style import StyleLearner
+from core.web_tools import WebToolbox
 from logging_setup import setup_logging
 
 
@@ -60,6 +69,28 @@ def load_system_prompt() -> str:
         return "你是家庭群里的智能助手，回答亲切、简洁、口语化。"
 
 
+def load_persona(config: Config) -> str:
+    path = Path(config.persona_path)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ""
+    lines = [
+        line for line in text.splitlines() if "<待补充" not in line
+    ]
+    return "\n".join(lines).strip()
+
+
+def load_style_profile(config: Config, group: str) -> str:
+    path = (
+        Path(config.style_dir) / group_key(group) / "profile.md"
+    )
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
 def capture_current_window(logger=None) -> Any:
     window = find_wechat_window()
     if logger is not None:
@@ -67,6 +98,46 @@ def capture_current_window(logger=None) -> Any:
     if window is None:
         return None
     return capture_window_image(window.window_id)
+
+
+def scroll_chat_to_bottom(window=None) -> None:
+    try:
+        from Quartz import (
+            CGEventCreate,
+            CGEventCreateMouseEvent,
+            CGEventCreateScrollWheelEvent,
+            CGEventGetLocation,
+            CGEventPost,
+            CGWarpMouseCursorPosition,
+            kCGHIDEventTap,
+            kCGEventMouseMoved,
+            kCGScrollEventUnitLine,
+        )
+    except Exception:
+        return
+    if window is None:
+        window = find_wechat_window()
+    if window is None:
+        return
+    original = CGEventGetLocation(CGEventCreate(None))
+    x = window.x + 0.65 * window.width
+    y = window.y + 0.45 * window.height
+    try:
+        move = CGEventCreateMouseEvent(None, kCGEventMouseMoved, (x, y), 0)
+        CGEventPost(kCGHIDEventTap, move)
+        time.sleep(0.03)
+        for _ in range(2):
+            event = CGEventCreateScrollWheelEvent(
+                None, kCGScrollEventUnitLine, 1, -50
+            )
+            CGEventPost(kCGHIDEventTap, event)
+            time.sleep(0.08)
+        time.sleep(0.1)
+    finally:
+        try:
+            CGWarpMouseCursorPosition(original)
+        except Exception:
+            pass
 
 
 def click_at(x: float, y: float) -> None:
@@ -88,6 +159,50 @@ def click_at(x: float, y: float) -> None:
     CGEventPost(kCGHIDEventTap, down)
     time.sleep(0.05)
     CGEventPost(kCGHIDEventTap, up)
+
+
+def right_click_at(x: float, y: float) -> None:
+    from Quartz import (
+        CGEventCreateMouseEvent,
+        CGEventPost,
+        kCGHIDEventTap,
+        kCGEventRightMouseDown,
+        kCGEventRightMouseUp,
+        kCGMouseButtonRight,
+    )
+
+    down = CGEventCreateMouseEvent(
+        None, kCGEventRightMouseDown, (x, y), kCGMouseButtonRight
+    )
+    up = CGEventCreateMouseEvent(
+        None, kCGEventRightMouseUp, (x, y), kCGMouseButtonRight
+    )
+    CGEventPost(kCGHIDEventTap, down)
+    time.sleep(0.05)
+    CGEventPost(kCGHIDEventTap, up)
+
+
+def press_escape() -> None:
+    from Quartz import (
+        CGEventCreateKeyboardEvent,
+        CGEventPost,
+        kCGHIDEventTap,
+    )
+
+    down = CGEventCreateKeyboardEvent(None, 53, True)
+    up = CGEventCreateKeyboardEvent(None, 53, False)
+    CGEventPost(kCGHIDEventTap, down)
+    time.sleep(0.02)
+    CGEventPost(kCGHIDEventTap, up)
+
+
+def capture_full_screen() -> tuple[Any, float, float]:
+    from AppKit import NSScreen
+
+    frame = NSScreen.mainScreen().frame()
+    width = float(frame.size.width)
+    height = float(frame.size.height)
+    return capture_region_image(0, 0, width, height), width, height
 
 
 def paste_text(text: str) -> None:
@@ -163,6 +278,12 @@ def build_sender(config: Config, logger) -> Sender:
         sleep=time.sleep,
         settle_s=config.send_settle_seconds,
         chat_pane_x_ratio=config.chat_pane_x_ratio,
+        right_click=right_click_at,
+        press_escape=press_escape,
+        quote_mode=config.quote_mode,
+        quote_fallback_mention=config.quote_fallback_mention,
+        logger=logger,
+        capture_screen=capture_full_screen,
     )
     return Sender(deps)
 
@@ -186,7 +307,17 @@ def build_ocr(config: Config, logger):
     return recognize_with_debug
 
 
-def build_monitor(config: Config, logger) -> Monitor:
+def build_monitor(
+    config: Config, logger
+) -> tuple[Monitor, LearningScheduler | None]:
+    tool_executor = None
+    if config.web_search_enabled:
+        toolbox = WebToolbox(
+            max_results=config.web_search_max_results,
+            timeout=config.web_search_timeout_seconds,
+            logger=logger,
+        )
+        tool_executor = toolbox.execute
     client = DeepSeekClient(
         api_key=config.deepseek_api_key,
         model=config.deepseek_model,
@@ -194,14 +325,60 @@ def build_monitor(config: Config, logger) -> Monitor:
         timeout_s=20.0,
         max_attempts=3,
         logger=logger,
+        tool_executor=tool_executor,
+        max_tool_rounds=config.web_search_max_rounds,
+    )
+    profile_store = ProfileStore(
+        config.profile_dir,
+        config.profile_max_facts,
+        config.profile_max_chars,
+        logger=logger,
     )
     chat = ChatService(
         client=client,
         memory=GroupMemory(
             config.max_history_rounds, config.expire_minutes
         ),
-        system_prompt=load_system_prompt(),
+        prompt_builder=PromptBuilder(
+            persona=load_persona(config),
+            base_rules=load_system_prompt(),
+            style_provider=lambda group: load_style_profile(
+                config, group
+            ),
+            profile_store=profile_store,
+            max_chars=config.prompt_max_chars,
+            roster_provider=lambda group: render_roster(
+                load_roster(config.roster_dir, group),
+                profile_store.load(group).get("members", {}),
+            ),
+        ),
         error_notice_in_group=config.error_notice_in_group,
+        logger=logger,
+    )
+    collector = None
+    state = None
+    if config.learning_enabled:
+        state = LearningState(
+            "runtime/learning_state.json", logger=logger
+        )
+        collector = ChatCollector(
+            store_chat_log=config.learning_store_chat_log,
+            chat_log_dir=config.chat_log_dir,
+            excluded_members=config.learning_excluded_members,
+            max_messages=config.learning_max_messages,
+            retention_days=config.learning_retention_days,
+            state=state,
+            logger=logger,
+        )
+        removed = collector.cleanup()
+        logger.info(
+            "chat collector enabled; cleaned %d old files", removed
+        )
+    quota = QuotaStore(
+        path=config.quota_file,
+        daily_limit=config.member_daily_limit,
+        primary_users=config.primary_users,
+        logger=logger,
     )
     deps = MonitorDeps(
         capture=lambda: capture_current_window(logger),
@@ -213,8 +390,50 @@ def build_monitor(config: Config, logger) -> Monitor:
         config=config,
         logger=logger,
         sleep=time.sleep,
+        collector=collector,
+        quota=quota,
+        refresh_chat=(
+            scroll_chat_to_bottom
+            if config.refresh_chat_on_stale
+            else None
+        ),
     )
-    return Monitor(deps)
+    monitor = Monitor(deps)
+    scheduler = None
+    if (
+        config.learning_enabled
+        and collector is not None
+        and state is not None
+    ):
+        learning_client = DeepSeekClient(
+            api_key=config.deepseek_api_key,
+            model=config.deepseek_model,
+            base_url=config.deepseek_base_url,
+            timeout_s=20.0,
+            max_attempts=3,
+            logger=logger,
+        )
+        scheduler = LearningScheduler(
+            ProfileLearner(
+                learning_client,
+                collector,
+                state,
+                profile_store,
+                config,
+                logger,
+            ),
+            StyleLearner(
+                learning_client,
+                collector,
+                state,
+                config,
+                logger,
+            ),
+            group_provider=lambda: monitor.current_group,
+            interval_s=config.learning_check_seconds,
+            logger=logger,
+        )
+    return monitor, scheduler
 
 
 def main() -> int:
@@ -240,12 +459,17 @@ def main() -> int:
     signal.signal(signal.SIGTERM, stop)
 
     logger.info("wxbot starting")
+    monitor, scheduler = build_monitor(config, logger)
+    if scheduler is not None:
+        scheduler.start()
     try:
-        build_monitor(config, logger).run_forever()
+        monitor.run_forever()
     except KeyboardInterrupt:
         logger.info("wxbot stopping")
         return 0
     finally:
+        if scheduler is not None:
+            scheduler.stop()
         lock.close()
     return 0
 

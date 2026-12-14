@@ -75,3 +75,48 @@ def test_groups_have_separate_history():
     svc.handle_group_message("g1", "Alice", "one")
     svc.handle_group_message("g2", "Bob", "two")
     assert [m["content"] for m in fake.last_messages] == ["sys", "[Bob] two"]
+
+
+class FakeBuilder:
+    def build(self, group, sender):
+        return f"prompt:{group}:{sender}"
+
+
+class FailingBuilder:
+    def build(self, group, sender):
+        raise RuntimeError("builder down")
+
+
+class RecordingLogger:
+    def __init__(self):
+        self.calls = []
+
+    def exception(self, *args, **kwargs):
+        self.calls.append(("exception", args))
+
+
+def test_chat_uses_prompt_builder():
+    fake = FakeDeepSeek("ok")
+    mem = GroupMemory(2, 30, clock=lambda: 0.0)
+    svc = ChatService(fake, mem, prompt_builder=FakeBuilder())
+    svc.handle_group_message("g1", "Alice", "你好")
+    assert fake.last_messages[0] == {
+        "role": "system",
+        "content": "prompt:g1:Alice",
+    }
+
+
+def test_chat_falls_back_when_prompt_builder_fails():
+    fake = FakeDeepSeek("ok")
+    mem = GroupMemory(2, 30, clock=lambda: 0.0)
+    logger = RecordingLogger()
+    svc = ChatService(
+        fake,
+        mem,
+        prompt_builder=FailingBuilder(),
+        logger=logger,
+    )
+    result = svc.handle_group_message("g1", "Alice", "你好")
+    assert result.reply == "ok"
+    assert fake.last_messages[0]["content"]
+    assert logger.calls

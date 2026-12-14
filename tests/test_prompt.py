@@ -1,0 +1,98 @@
+from __future__ import annotations
+
+from datetime import datetime
+
+from core.profiles import ProfileStore
+from core.prompt import PromptBuilder
+
+
+def make_store(tmp_path):
+    store = ProfileStore(str(tmp_path), 50, 2000)
+    store.merge(
+        "家庭群",
+        {
+            "members": {
+                "张三": {
+                    "summary": "喜欢钓鱼",
+                    "facts": [
+                        {
+                            "text": "住在杭州",
+                            "evidence": "",
+                            "confidence": 0.8,
+                        }
+                    ],
+                },
+                "李四": {"summary": "爱看球", "facts": []},
+            }
+        },
+    )
+    return store
+
+
+def test_prompt_contains_persona_group_profile_and_rules(tmp_path):
+    store = make_store(tmp_path)
+    builder = PromptBuilder(
+        "你是小齐哥",
+        "简洁口语化",
+        lambda group: "风格：短句",
+        store,
+        clock=lambda: datetime(2026, 12, 13, 21, 0),
+    )
+    prompt = builder.build("家庭群", "张三")
+    assert "小齐哥" in prompt
+    assert "家庭群" in prompt
+    assert "喜欢钓鱼" in prompt
+    assert "住在杭州" in prompt
+    assert "2026-12-13" in prompt
+    assert "风格：短句" in prompt
+    assert "不冒充大号" in prompt
+
+
+def test_prompt_omits_unknown_profile(tmp_path):
+    store = make_store(tmp_path)
+    builder = PromptBuilder(
+        "你是小齐哥",
+        "简洁",
+        lambda group: "",
+        store,
+    )
+    prompt = builder.build("家庭群", "王五")
+    assert "王五" in prompt
+    assert "暂无" in prompt
+    assert "不要编造" in prompt
+
+
+def test_prompt_includes_roster(tmp_path):
+    store = make_store(tmp_path)
+    builder = PromptBuilder(
+        "你是小齐哥", "简洁", lambda group: "", store
+    )
+    prompt = builder.build("家庭群", "张三")
+    assert "李四" in prompt
+
+
+def test_prompt_uses_roster_provider(tmp_path):
+    store = make_store(tmp_path)
+    builder = PromptBuilder(
+        "你是小齐哥",
+        "简洁",
+        lambda group: "",
+        store,
+        roster_provider=lambda group: "邵大健\n巴子",
+    )
+    prompt = builder.build("家庭群", "张三")
+    assert "邵大健" in prompt
+    assert "巴子" in prompt
+
+
+def test_prompt_respects_max_chars(tmp_path):
+    store = make_store(tmp_path)
+    builder = PromptBuilder(
+        "人" * 100,
+        "规" * 100,
+        lambda group: "风" * 100,
+        store,
+        max_chars=150,
+    )
+    prompt = builder.build("家庭群", "张三")
+    assert len(prompt) <= 150

@@ -22,6 +22,41 @@ class Config:
     poll_interval_seconds: float
     chat_pane_x_ratio: float
     max_pending_messages: int
+    learning_enabled: bool
+    learning_store_chat_log: bool
+    chat_log_dir: str
+    learning_retention_days: int
+    learning_max_messages: int
+    learning_excluded_members: tuple[str, ...]
+    learning_warmup_days: int
+    profile_refresh_hours: float
+    profile_batch_messages: int
+    profile_batch_chars: int
+    profile_max_facts: int
+    profile_max_chars: int
+    profile_runs_per_day: int
+    profile_dir: str
+    roster_dir: str
+    persona_path: str
+    prompt_max_chars: int
+    style_enabled: bool
+    style_corpus_dir: str
+    style_dir: str
+    style_refresh_days: int
+    style_min_new_messages: int
+    style_corpus_max_chars: int
+    learning_check_seconds: float
+    primary_users: tuple[str, ...]
+    member_daily_limit: int
+    quota_notice_enabled: bool
+    quota_file: str
+    quote_mode: str
+    quote_fallback_mention: bool
+    web_search_enabled: bool
+    web_search_max_results: int
+    web_search_timeout_seconds: float
+    web_search_max_rounds: int
+    refresh_chat_on_stale: bool
     max_reply_chars: int
     send_settle_seconds: float
     debug_save_captures: bool
@@ -110,6 +145,12 @@ def load_config(env: Mapping[str, str]) -> Config:
     allowed_groups = _list(env, "ALLOWED_GROUPS")
     if not allowed_groups:
         raise ConfigError("ALLOWED_GROUPS 至少需要一个群名")
+    primary_users = _list(env, "PRIMARY_USERS")
+    if not primary_users:
+        raise ConfigError("PRIMARY_USERS 至少需要一个昵称")
+    quote_mode = _str(env, "QUOTE_MODE", "native").lower()
+    if quote_mode not in {"native", "text", "off"}:
+        raise ConfigError("QUOTE_MODE 必须是 native/text/off")
 
     return Config(
         deepseek_api_key=deepseek_api_key,
@@ -123,9 +164,66 @@ def load_config(env: Mapping[str, str]) -> Config:
         expire_minutes=_int(env, "EXPIRE_MINUTES", 30),
         poll_interval_seconds=_float(env, "POLL_INTERVAL_SECONDS", 1.2, minimum=0.1),
         chat_pane_x_ratio=_float(
-            env, "CHAT_PANE_X_RATIO", 0.34, minimum=0.05, maximum=0.95
+            env, "CHAT_PANE_X_RATIO", 0.32, minimum=0.05, maximum=0.95
         ),
         max_pending_messages=_int(env, "MAX_PENDING_MESSAGES", 10),
+        learning_enabled=_bool(env, "LEARNING_ENABLED", True),
+        learning_store_chat_log=_bool(
+            env, "LEARNING_STORE_CHAT_LOG", True
+        ),
+        chat_log_dir=_str(env, "CHAT_LOG_DIR", "runtime/chat_log"),
+        learning_retention_days=_int(env, "LEARNING_RETENTION_DAYS", 180),
+        learning_max_messages=_int(env, "LEARNING_MAX_MESSAGES", 200000),
+        learning_excluded_members=_list(env, "LEARNING_EXCLUDED_MEMBERS"),
+        learning_warmup_days=_int(env, "LEARNING_WARMUP_DAYS", 3),
+        profile_refresh_hours=_float(
+            env, "PROFILE_REFRESH_HOURS", 24.0, minimum=0.0
+        ),
+        profile_batch_messages=_int(
+            env, "PROFILE_BATCH_MESSAGES", 200
+        ),
+        profile_batch_chars=_int(env, "PROFILE_BATCH_CHARS", 40000),
+        profile_max_facts=_int(env, "PROFILE_MAX_FACTS", 50),
+        profile_max_chars=_int(env, "PROFILE_MAX_CHARS", 2000),
+        profile_runs_per_day=_int(env, "PROFILE_RUNS_PER_DAY", 3),
+        profile_dir=_str(env, "PROFILE_DIR", "runtime/profiles"),
+        roster_dir=_str(env, "ROSTER_DIR", "runtime/rosters"),
+        persona_path=_str(
+            env, "PERSONA_PATH", "prompts/persona.md"
+        ),
+        prompt_max_chars=_int(env, "PROMPT_MAX_CHARS", 3000),
+        style_enabled=_bool(env, "STYLE_ENABLED", True),
+        style_corpus_dir=_str(env, "STYLE_CORPUS_DIR", "corpus"),
+        style_dir=_str(env, "STYLE_DIR", "runtime/style"),
+        style_refresh_days=_int(env, "STYLE_REFRESH_DAYS", 7),
+        style_min_new_messages=_int(
+            env, "STYLE_MIN_NEW_MESSAGES", 50
+        ),
+        style_corpus_max_chars=_int(
+            env, "STYLE_CORPUS_MAX_CHARS", 100000
+        ),
+        learning_check_seconds=_float(
+            env, "LEARNING_CHECK_SECONDS", 300.0, minimum=1.0
+        ),
+        primary_users=primary_users,
+        member_daily_limit=_int(env, "MEMBER_DAILY_LIMIT", 50),
+        quota_notice_enabled=_bool(env, "QUOTA_NOTICE_ENABLED", True),
+        quota_file=_str(env, "QUOTA_FILE", "runtime/quota.json"),
+        quote_mode=quote_mode,
+        quote_fallback_mention=_bool(
+            env, "QUOTE_FALLBACK_MENTION", True
+        ),
+        web_search_enabled=_bool(env, "WEB_SEARCH_ENABLED", True),
+        web_search_max_results=_int(
+            env, "WEB_SEARCH_MAX_RESULTS", 5
+        ),
+        web_search_timeout_seconds=_float(
+            env, "WEB_SEARCH_TIMEOUT_SECONDS", 8.0, minimum=1.0
+        ),
+        web_search_max_rounds=_int(env, "WEB_SEARCH_MAX_ROUNDS", 3),
+        refresh_chat_on_stale=_bool(
+            env, "REFRESH_CHAT_ON_STALE", True
+        ),
         max_reply_chars=_int(env, "MAX_REPLY_CHARS", 800),
         send_settle_seconds=_float(env, "SEND_SETTLE_SECONDS", 0.8, minimum=0.0),
         debug_save_captures=_bool(env, "DEBUG_SAVE_CAPTURES", False),

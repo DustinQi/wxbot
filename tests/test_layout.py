@@ -1,10 +1,16 @@
 from bridge.layout import (
     group_allowed,
+    has_mention_content,
     mentions_bot,
+    normalize_group_name,
+    normalize_sender,
     parse_group_title,
     parse_messages,
+    preview_is_stale,
+    sidebar_preview,
+    strip_bot_mentions,
 )
-from bridge.models import OcrRow
+from bridge.models import OcrRow, ParsedMessage
 
 ROWS = [
     OcrRow("bot-test （2）", 697, 92, 163, 33),
@@ -111,6 +117,19 @@ def test_message_near_input_is_kept():
     assert msgs[0].text == "@dq抱特 底部消息"
 
 
+def test_timestamp_with_trailing_punctuation_is_noise():
+    rows = [
+        OcrRow("bot-test （2）", 697, 92, 163, 33),
+        OcrRow("DustinQ", 807, 365, 91, 25),
+        OcrRow("@小齐哥 测试", 832, 420, 240, 33),
+        OcrRow("22:19.", 1140, 500, 70, 28),
+        OcrRow("DustinQ", 807, 560, 91, 25),
+        OcrRow("@小齐哥 另一条", 832, 615, 240, 33),
+    ]
+    msgs = parse_messages(rows, 1896, 1416, "bot-test", 0.34)
+    assert [m.text for m in msgs] == ["@小齐哥 测试", "@小齐哥 另一条"]
+
+
 def test_multiline_message_is_merged():
     rows = [
         OcrRow("bot-test", 697, 92, 100, 30),
@@ -122,3 +141,69 @@ def test_multiline_message_is_merged():
     assert len(msgs) == 1
     assert msgs[0].sender == "Alice"
     assert msgs[0].text == "第一行\n第二行"
+
+
+def test_parsed_message_has_anchor_bbox():
+    msgs = parse_messages(ROWS, 1896, 1416, "bot-test", 0.34)
+    assert msgs[1].x == 832
+    assert msgs[1].w == 240
+    assert msgs[1].h == 33
+
+
+def test_group_allowed_tolerates_ocr_emoji_noise():
+    assert group_allowed("今年一起发大财》%", ["今年一起发大财💸"])
+    assert group_allowed("今年一起发大财💸", ["今年一起发大财"])
+    assert not group_allowed("家庭群2", ["家庭群"])
+
+
+def test_normalize_group_name_strips_trailing_symbols_only():
+    assert normalize_group_name("bot-test （2）") == "bot-test"
+    assert normalize_group_name("今年一起发大财》%") == "今年一起发大财"
+
+
+def test_strip_bot_mentions_variants():
+    assert strip_bot_mentions("@小齐哥 你好", "小齐哥") == "你好"
+    assert strip_bot_mentions("＠小齐哥", "小齐哥") == ""
+    assert strip_bot_mentions("@小齐哥　", "小齐哥") == ""
+    assert strip_bot_mentions("@小齐哥 @别人 你好", "小齐哥") == "@别人 你好"
+    assert strip_bot_mentions("@小齐 你好", "小齐哥", ["小齐"]) == "你好"
+
+
+def test_has_mention_content():
+    assert not has_mention_content("@小齐哥   ", "小齐哥")
+    assert has_mention_content("@小齐哥 测试", "小齐哥")
+
+
+def test_normalize_sender_strips_trailing_punctuation():
+    assert normalize_sender("我看你们熄。") == normalize_sender("我看你们熄")
+    assert normalize_sender("一颗苹果、") == "一颗苹果"
+    assert normalize_sender(" 张三 ") == "张三"
+
+
+def test_sidebar_preview_extracts_latest_preview():
+    rows = [
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow("22:51", 521, 138, 59, 21),
+        OcrRow("DustinQ：@小齐哥 合肥明天⋯", 235, 178, 325, 31),
+    ]
+    assert sidebar_preview(rows, "bot-test", 1760, 1280, 0.32) == (
+        "@小齐哥 合肥明天"
+    )
+
+
+def test_preview_is_stale_compares_recent_messages():
+    old = ParsedMessage(
+        "bot-test", "DustinQ", "@DustinQ 我查不到", "out", 0, 300
+    )
+    new = ParsedMessage(
+        "bot-test",
+        "DustinQ",
+        "@小齐哥 合肥明天的天气如何",
+        "in",
+        1,
+        500,
+    )
+    assert preview_is_stale("@小齐哥 合肥明天", [old])
+    assert not preview_is_stale("@小齐哥 合肥明天", [old, new])
+    assert not preview_is_stale("[图片]", [old])
+    assert not preview_is_stale("a", [old])

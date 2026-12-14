@@ -1,9 +1,12 @@
 import pytest
 
 from bridge.actions import (
+    QuoteTarget,
     Sender,
+    find_quote_menu_item,
     find_send_button,
     input_click_point,
+    locate_quote_target,
     send_button_click_point,
     verify_sent,
 )
@@ -29,6 +32,13 @@ class FakeDeps:
         self.clear_calls = 0
         self.activations = 0
         self.unminimized = 0
+        self.right_clicks = []
+        self.escapes = 0
+        self.events = []
+        self.quote_mode = "native"
+        self.quote_fallback_mention = True
+        self.logger = None
+        self.capture_screen = None
         self.window = WINDOW
         self.settle_s = 0.8
         self.chat_pane_x_ratio = 0.34
@@ -47,12 +57,22 @@ class FakeDeps:
 
     def click(self, x, y):
         self.clicks.append((x, y))
+        self.events.append("click")
+
+    def right_click(self, x, y):
+        self.right_clicks.append((x, y))
+        self.events.append("right_click")
+
+    def press_escape(self):
+        self.escapes += 1
+        self.events.append("escape")
 
     def paste(self, text):
         self.paste_calls.append(text)
 
     def clear_input(self):
         self.clear_calls += 1
+        self.events.append("clear")
 
     def activate(self):
         self.activations += 1
@@ -79,6 +99,103 @@ def test_find_send_button_ignores_message_text_containing_send():
         OcrRow("发送", 1639, 1195, 51, 28),
     ]
     assert find_send_button(rows) == rows[1]
+
+
+def test_find_send_button_prefers_bottom_input_area():
+    rows = [
+        OcrRow("发送", 700, 400, 50, 30),
+        OcrRow("发送", 1639, 1195, 51, 28),
+    ]
+    assert (
+        find_send_button(rows, input_top=1280 * 0.76, min_x=0).y
+        == 1195
+    )
+
+
+QUOTE_MENU_ROWS = [
+    OcrRow("DustinQ", 739.2, 191.1, 92.3, 23.9),
+    OcrRow("@小齐哥 回到测试群了吗？", 764.3, 242.3, 346.5, 48.2),
+    OcrRow("复制", 1007.9, 291.0, 58.8, 33.5),
+    OcrRow("引用", 1007.9, 840.6, 58.8, 33.4),
+    OcrRow("发送", 1639.8, 1195.7, 51.2, 30.7),
+]
+
+
+def test_find_quote_menu_item():
+    assert find_quote_menu_item(QUOTE_MENU_ROWS).text == "引用"
+
+
+def test_locate_quote_target_matches_incoming_row():
+    out_duplicate = OcrRow(
+        "@小齐哥 回到测试群了吗？", 1400, 242.3, 346.5, 48.2
+    )
+    target = QuoteTarget(
+        "DustinQ", "@小齐哥 回到测试群了吗？", 250
+    )
+    row = locate_quote_target(
+        [out_duplicate, *QUOTE_MENU_ROWS], 1760, 1280, 0.34, target
+    )
+    assert row is not None
+    assert row.x == 764.3
+
+
+def test_locate_quote_target_returns_none_when_scrolled_away():
+    target = QuoteTarget(
+        "DustinQ", "@小齐哥 回到测试群了吗？", 1200
+    )
+    assert (
+        locate_quote_target(
+            QUOTE_MENU_ROWS, 1760, 1280, 0.34, target
+        )
+        is None
+    )
+
+
+def test_locate_quote_target_chooses_nearest_duplicate():
+    sender_one = OcrRow("DustinQ", 739, 190, 92, 24)
+    first = OcrRow("@小齐哥 测试", 764, 242, 240, 40)
+    sender_two = OcrRow("DustinQ", 739, 448, 92, 24)
+    second = OcrRow("@小齐哥 测试", 764, 500, 240, 40)
+    target = QuoteTarget("DustinQ", "@小齐哥 测试", 480)
+    assert (
+        locate_quote_target(
+            [sender_one, first, sender_two, second],
+            1760,
+            1280,
+            0.34,
+            target,
+        ).y
+        == 500
+    )
+
+
+def test_locate_quote_target_rejects_duplicate_from_other_sender():
+    dq_sender = OcrRow("DustinQ", 739, 190, 92, 24)
+    dq = OcrRow("@小齐哥 测试", 764, 242, 240, 40)
+    alice_sender = OcrRow("Alice", 744, 448, 92, 24)
+    alice = OcrRow("@小齐哥 测试", 764, 500, 240, 40)
+    target = QuoteTarget("DustinQ", "@小齐哥 测试", 480)
+    row = locate_quote_target(
+        [dq_sender, dq, alice_sender, alice],
+        1760,
+        1280,
+        0.34,
+        target,
+    )
+    assert row is not None
+    assert row.y == 242
+
+
+def test_locate_quote_target_matches_multiline_first_line():
+    sender = OcrRow("DustinQ", 739, 250, 92, 24)
+    row = OcrRow("第一行", 764, 300, 240, 40)
+    target = QuoteTarget("DustinQ", "第一行\n第二行", 305)
+    assert (
+        locate_quote_target(
+            [sender, row], 1760, 1280, 0.34, target
+        )
+        is row
+    )
 
 
 def test_send_button_click_point_uses_center():
@@ -153,3 +270,153 @@ def test_cleared_input_without_bubble_is_treated_as_sent():
     assert Sender(deps).send_text("好的，我看看") is True
     assert len(deps.clicks) == 2
     assert deps.clear_calls == 1
+
+
+def test_sender_native_quote_happy_path():
+    sender = OcrRow("DustinQ", 739, 190, 92, 24)
+    target = OcrRow("@小齐哥 测试", 764, 242, 240, 40)
+    menu = [target, OcrRow("引用", 1007, 840, 58, 33)]
+    quote_input = [
+        OcrRow("DustinQ：@小齐哥 测试", 600, 1100, 300, 30),
+        OcrRow("回复", 640, 1019, 100, 30),
+    ]
+    send = [OcrRow("发送", 1639, 1195, 51, 28)]
+    out = [OcrRow("回复", 1414, 819, 171, 33), PLACEHOLDER]
+    deps = FakeDeps([[sender, target], menu, quote_input, send, out])
+    assert (
+        Sender(deps).send_text(
+            "回复", QuoteTarget("DustinQ", "@小齐哥 测试", 250)
+        )
+        is True
+    )
+    assert len(deps.right_clicks) == 1
+    assert deps.escapes == 0
+    assert deps.clear_calls == 1
+    assert deps.paste_calls == ["回复"]
+    assert len(deps.clicks) == 3
+    assert deps.events.index("clear") < deps.events.index("right_click")
+
+
+def test_sender_quote_uses_full_screen_capture_for_menu():
+    sender = OcrRow("DustinQ", 739, 190, 92, 24)
+    target = OcrRow("@小齐哥 测试", 764, 242, 240, 40)
+    menu = [
+        OcrRow("复制", 1007, 291, 58, 33),
+        OcrRow("引用", 1007, 1500, 58, 33),
+    ]
+    quote_input = [
+        OcrRow("DustinQ：@小齐哥 测试", 600, 1100, 300, 30),
+    ]
+    send = [OcrRow("发送", 1639, 1195, 51, 28)]
+    out = [OcrRow("回复", 1414, 819, 171, 33), PLACEHOLDER]
+    deps = FakeDeps([[sender, target], menu, quote_input, send, out])
+    deps.capture_screen = lambda: (object(), 1710.0, 1107.0)
+    assert (
+        Sender(deps).send_text(
+            "回复", QuoteTarget("DustinQ", "@小齐哥 测试", 250)
+        )
+        is True
+    )
+    assert len(deps.right_clicks) == 1
+    assert deps.escapes == 0
+    assert deps.clear_calls == 1
+    assert deps.paste_calls == ["回复"]
+
+
+def test_sender_quote_fallback_when_target_missing():
+    deps = FakeDeps([[], [SEND], [OUT, PLACEHOLDER]])
+    assert (
+        Sender(deps).send_text(
+            "回复", QuoteTarget("DustinQ", "@小齐哥 测试", 250)
+        )
+        is True
+    )
+    assert deps.right_clicks == []
+    assert deps.paste_calls == ["@DustinQ 回复"]
+    assert deps.clear_calls == 2
+    assert len(deps.clicks) == 3
+
+
+def test_sender_quote_fallback_when_menu_missing():
+    sender = OcrRow("DustinQ", 739, 190, 92, 24)
+    target = OcrRow("@小齐哥 测试", 764, 242, 240, 40)
+    deps = FakeDeps(
+        [[sender, target], [sender, target], [SEND], [OUT, PLACEHOLDER]]
+    )
+    assert (
+        Sender(deps).send_text(
+            "回复", QuoteTarget("DustinQ", "@小齐哥 测试", 250)
+        )
+        is True
+    )
+    assert deps.escapes == 1
+    assert deps.paste_calls == ["@DustinQ 回复"]
+    assert deps.clear_calls == 2
+    assert len(deps.clicks) == 3
+
+
+def test_sender_quote_fallback_when_quote_block_missing():
+    sender = OcrRow("DustinQ", 739, 190, 92, 24)
+    target = OcrRow("@小齐哥 测试", 764, 242, 240, 40)
+    menu = [target, OcrRow("引用", 1007, 840, 58, 33)]
+    deps = FakeDeps(
+        [
+            [sender, target],
+            menu,
+            [PLACEHOLDER],
+            [SEND],
+            [OUT, PLACEHOLDER],
+        ]
+    )
+    assert (
+        Sender(deps).send_text(
+            "回复", QuoteTarget("DustinQ", "@小齐哥 测试", 250)
+        )
+        is True
+    )
+    assert deps.escapes == 1
+    assert deps.paste_calls == ["@DustinQ 回复"]
+    assert deps.clear_calls == 2
+    assert len(deps.clicks) == 4
+
+
+def test_sender_text_mode_prefixes_without_right_click():
+    deps = FakeDeps([[SEND], [OUT, PLACEHOLDER]])
+    deps.quote_mode = "text"
+    assert (
+        Sender(deps).send_text(
+            "回复", QuoteTarget("DustinQ", "@小齐哥 测试", 250)
+        )
+        is True
+    )
+    assert deps.right_clicks == []
+    assert deps.paste_calls == ["@DustinQ 回复"]
+    assert deps.clear_calls == 1
+
+
+def test_sender_off_mode_sends_text_without_quote_or_prefix():
+    deps = FakeDeps([[SEND], [OUT, PLACEHOLDER]])
+    deps.quote_mode = "off"
+    assert (
+        Sender(deps).send_text(
+            "回复", QuoteTarget("DustinQ", "@小齐哥 测试", 250)
+        )
+        is True
+    )
+    assert deps.right_clicks == []
+    assert deps.paste_calls == ["回复"]
+    assert deps.clear_calls == 1
+
+
+def test_sender_quote_fallback_without_mention_prefix():
+    deps = FakeDeps([[], [SEND], [OUT, PLACEHOLDER]])
+    deps.quote_fallback_mention = False
+    assert (
+        Sender(deps).send_text(
+            "回复", QuoteTarget("DustinQ", "@小齐哥 测试", 250)
+        )
+        is True
+    )
+    assert deps.paste_calls == ["回复"]
+    assert deps.clear_calls == 2
+    assert len(deps.clicks) == 3

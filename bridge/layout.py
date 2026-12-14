@@ -8,7 +8,7 @@ from bridge.models import Direction, OcrRow, ParsedMessage
 
 _WHITESPACE_RE = re.compile(r"[\s​-‍﻿]+")
 _MEMBER_COUNT_RE = re.compile(r"[（(]\s*\d+\s*[)）]\s*$")
-_TIMESTAMP_RE = re.compile(r"^\d{1,2}:\d{2}$")
+_TIMESTAMP_RE = re.compile(r"^\d{1,2}:\d{2}[.。·,，、]*$")
 _SYSTEM_MARKERS = (
     "修改群名",
     "加入了群聊",
@@ -27,6 +27,16 @@ def normalize_text(text: str) -> str:
     return _WHITESPACE_RE.sub("", normalized)
 
 
+def normalize_sender(text: str) -> str:
+    normalized = normalize_text(text)
+    while normalized and unicodedata.category(normalized[-1])[0] in {
+        "P",
+        "S",
+    }:
+        normalized = normalized[:-1]
+    return normalized
+
+
 def mentions_bot(
     text: str, nickname: str, aliases: Sequence[str] = ()
 ) -> bool:
@@ -38,10 +48,43 @@ def mentions_bot(
     return False
 
 
+_MENTION_GAP = r"[\s​-‍﻿]*"
+
+
+def _mention_pattern(target: str) -> re.Pattern[str] | None:
+    normalized = normalize_text(target).lstrip("@")
+    if not normalized:
+        return None
+    return re.compile(
+        "@" + _MENTION_GAP + _MENTION_GAP.join(map(re.escape, normalized)),
+        re.IGNORECASE,
+    )
+
+
+def strip_bot_mentions(
+    text: str, nickname: str, aliases: Sequence[str] = ()
+) -> str:
+    normalized = unicodedata.normalize("NFKC", text)
+    for target in (nickname, *aliases):
+        pattern = _mention_pattern(target)
+        if pattern is not None:
+            normalized = pattern.sub("", normalized)
+    return normalized.strip()
+
+
+def has_mention_content(
+    text: str, nickname: str, aliases: Sequence[str] = ()
+) -> bool:
+    return bool(normalize_text(strip_bot_mentions(text, nickname, aliases)))
+
+
 def normalize_group_name(title: str) -> str:
     normalized = unicodedata.normalize("NFKC", title).strip()
     normalized = _MEMBER_COUNT_RE.sub("", normalized)
-    return _WHITESPACE_RE.sub("", normalized)
+    normalized = _WHITESPACE_RE.sub("", normalized)
+    while normalized and unicodedata.category(normalized[-1])[0] in {"P", "S"}:
+        normalized = normalized[:-1]
+    return normalized
 
 
 def group_allowed(
@@ -75,6 +118,69 @@ def parse_group_title(
         return ""
     title = min(candidates, key=lambda row: (row.x, row.y)).text
     return normalize_group_name(title)
+
+
+def sidebar_preview(
+    rows: Sequence[OcrRow],
+    title: str,
+    image_width: float,
+    image_height: float,
+    chat_pane_x_ratio: float,
+) -> str:
+    chat_left = image_width * chat_pane_x_ratio
+    sidebar = [
+        row for row in rows if row.x < chat_left and row.text.strip()
+    ]
+    normalized_title = normalize_group_name(title)
+    title_row = next(
+        (
+            row
+            for row in sorted(sidebar, key=lambda item: item.y)
+            if normalize_group_name(row.text) == normalized_title
+        ),
+        None,
+    )
+    if title_row is None:
+        return ""
+    candidates = [
+        row
+        for row in sidebar
+        if title_row.y + 15 <= row.y <= title_row.y + 80
+        and row.x >= title_row.x - 20
+    ]
+    if not candidates:
+        return ""
+    preview_row = min(candidates, key=lambda item: item.y)
+    text = preview_row.text.strip()
+    for separator in ("：", ":"):
+        if separator in text:
+            name, _, rest = text.partition(separator)
+            if len(name) <= 20 and rest.strip():
+                text = rest.strip()
+                break
+    return text.rstrip("…⋯.。 ").strip()
+
+
+def preview_is_stale(
+    preview: str, messages: Sequence[ParsedMessage]
+) -> bool:
+    content = normalize_text(preview)
+    if (
+        len(content) < 2
+        or content.startswith("[")
+        or content.startswith("［")
+    ):
+        return False
+    recent = [
+        normalize_text(message.text)
+        for message in messages[-2:]
+        if message.text.strip()
+    ]
+    if not recent:
+        return True
+    return not any(
+        content in text or text in content for text in recent
+    )
 
 
 def _block_direction(
@@ -188,6 +294,9 @@ def parse_messages(
                 direction=direction,
                 order=order,
                 y=first_row.y,
+                x=first_row.x,
+                w=first_row.w,
+                h=first_row.h,
             )
         )
     return messages
