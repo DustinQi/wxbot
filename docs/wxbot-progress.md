@@ -1,4 +1,69 @@
-# wxbot 当前进度（2026-12-14）
+# wxbot 当前进度（2026-12-19）
+
+## 最新状态（2026-12-19：无头 macOS VM 方案）
+
+- 方案：按 `dq_bot_advise.txt` / `docs/superpowers/specs/2026-12-17-wxbot-macos-vm-design.md`，
+  放弃 Pad 协议主线（`2026-12-15-wxbot-pad-protocol-design.md` 已被取代），改为
+  **Tart macOS guest 跑现有视觉 RPA**（当前部署为带前台窗口模式；纯无头可用 `--no-graphics`）。
+- 宿主：Tart 2.43.0（手动安装 release 到 `/opt/homebrew/Cellar/tart/2.43.0`，
+  symlink `/opt/homebrew/bin/tart`）；macOS 14.8.9 / M3 / 16GB。
+- VM：`wxbot-sonoma`（macOS 14.8.7，4 CPU / 6GB / 1440x900；当前带窗口运行，早期为 headless），
+  基线快照 `wxbot-sonoma-base`；guest 用户 admin/admin，默认自动登录、
+  FileVault 关闭、睡眠/灭屏/屏保关闭、免密 sudo、SSH + guest agent；
+  系统语言 zh-Hans、时区 Asia/Shanghai。
+- 宿主 LaunchAgents：
+  - `com.wxbot.vm` → `deploy/launchd/run_vm.sh`
+    （当前为 `caffeinate -s -i /opt/homebrew/bin/tart run wxbot-sonoma` 带窗口模式，
+    便于前台实时查看；早期 headless 为 `--no-graphics`），
+    登录自启、KeepAlive；`tart stop` 后会自动重启 VM。Tart 窗口标题
+    `wxbot-sonoma`，可能被其他应用遮挡，可用 System Events 置前。
+  - `com.wxbot.heartbeat` → `deploy/heartbeat.py`（每 300s）：
+    SSH 到 guest 运行 `tools/guest_health.py`，检查外网、bot 进程、
+    WeChat 窗口、OCR 行数和当前群是否白名单；状态写
+    `runtime/heartbeat.json` 与 `logs/heartbeat.log`；失败发 macOS 通知，
+    可配 `.env` 的 `HEARTBEAT_WEBHOOK_URL` 做 Bark/Webhook 推送。
+- guest 内：
+  - 仓库在 `/Volumes/work/repo/wxbot`，Python 3.11 framework/venv 与
+    `WeChat.app` 从宿主复制；WeChat 已从宿主退出并登录同一小号（小齐哥）。
+  - LaunchAgent `~/Library/LaunchAgents/com.wxbot.plist` → `run.sh`，KeepAlive；
+    当前 PID 约 710（Guest 2026-12-19 10:59 重启后，实际以 guest
+    `launchctl print gui/501/com.wxbot` 或 `runtime/wxbot.lock` 为准），监视 `bot-test` 群。
+  - TCC 已通过 guest 系统弹窗授权：屏幕录制 + 辅助功能（`python3`，client
+    `/Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11`）。
+    python3.11 的 TCC 客户端名称在系统设置里显示为 `python3`。
+  - OCR 适配：guest 中文 OCR 会把底部图标和按钮合并成 `③ 发送`、
+    `④ 引用`；`bridge/actions.py` 已支持带图标前缀的标签匹配，发送按钮
+    点击位置偏右，右键菜单同样兼容。
+- 验证结果：
+  - 宿主锁屏期间（10:40:38）收到 `@小齐哥 你是谁`，0.38s 后生成回复并
+    `send chunk ok=True`（无引用降级 warning）；锁屏运行正常。
+  - `bot-test` 原生引用回复验证通过（回复「在 测试正常」）。
+  - 测试：`./venv/bin/pytest -q` → **218 passed, 2 skipped**（含 Transport 抽象、
+    guest OCR 兼容、心跳健康检查）。
+- 已实现 Transport 抽象：`transport/base.py`（`Message` / `Transport`）、
+  `transport/visual.py`（视觉 RPA 实现）、`core/runtime.py`（`BotRuntime` 只依赖
+  Transport）、`bridge/monitor.py` 兼容 facade；`app.py` 通过 facade 使用。
+- 当前待办/注意：
+  - 当前窗口在 `bot-test`；按专家建议稳定运行一周后再切家庭群；切回家庭群时
+    把 `runtime/learning_state.json` 中家庭群 `warmup_started_at` 重置到切回时刻。
+  - VM 重启后 WeChat 可能自动登录（不一定出现登录页），但主窗口可能没有选中任何
+    会话；机器人只监听当前打开的聊天窗口，必须先手动选中目标群（当前 `bot-test`）
+    才会处理消息。未选中时心跳会报 `chat pane not on whitelisted group: ''`，
+    选中后恢复 `ok`。待办：可加「启动后自动聚焦白名单群」的兜底；手机确认登录
+    无法绕过。
+  - 切到带窗口启动后尚未重新做宿主锁屏实测；此前锁屏实测通过是在 headless 阶段。
+  - 宿主网络切换/长时间运行后曾出现 VM NAT 失效（guest 显示「当前网络不可用」、
+    能 ping 网关但外网 TCP 超时）；`tart stop wxbot-sonoma` 让 LaunchAgent 重启
+    VM 可恢复，但之后 WeChat 需要在手机确认登录（协议限制，任何方案都绕不开）。
+  - 心跳通知目前是宿主系统通知 + 可选 webhook；若需要推到大号私聊或 Bark，
+    需要在 `.env` 配 `HEARTBEAT_WEBHOOK_URL` 或补充通知实现。
+  - 宿主 LaunchAgent 的 VM 启动依赖宿主登录会话；宿主注销会停止 VM。
+  - 本轮代码仍未提交（用户未要求 commit）；`dq_bot_advise.txt` 留在根目录未入库。
+  - 旧视觉 RPA 相关文档见下方历史记录（2026-12-14）。
+
+---
+
+## 历史进度（2026-12-14）
 
 ## 分支与状态
 

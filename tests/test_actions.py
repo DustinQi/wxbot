@@ -112,6 +112,11 @@ def test_find_send_button_prefers_bottom_input_area():
     )
 
 
+def test_find_send_button_matches_icon_prefix():
+    rows = [OcrRow("③ 发送", 1543.8, 1192.9, 144.1, 38.1)]
+    assert find_send_button(rows) is rows[0]
+
+
 QUOTE_MENU_ROWS = [
     OcrRow("DustinQ", 739.2, 191.1, 92.3, 23.9),
     OcrRow("@小齐哥 回到测试群了吗？", 764.3, 242.3, 346.5, 48.2),
@@ -123,6 +128,14 @@ QUOTE_MENU_ROWS = [
 
 def test_find_quote_menu_item():
     assert find_quote_menu_item(QUOTE_MENU_ROWS).text == "引用"
+
+
+def test_find_quote_menu_item_matches_icon_prefix():
+    rows = [
+        OcrRow("复制", 1471, 707.6, 74.5, 43.4),
+        OcrRow("④ 引用", 1433.8, 1260.0, 105.5, 31.0),
+    ]
+    assert find_quote_menu_item(rows) is rows[1]
 
 
 def test_locate_quote_target_matches_incoming_row():
@@ -205,6 +218,15 @@ def test_send_button_click_point_uses_center():
     )
     assert p == pytest.approx(
         (828 + (1665 + 25.5) / 2, 39 + (1210 + 14) / 2)
+    )
+
+
+def test_send_button_click_point_biases_right_for_icon_prefix():
+    w = WindowInfo(127, 828, 39, 880, 640)
+    row = OcrRow("③ 发送", 1543.8, 1192.9, 144.1, 38.1)
+    p = send_button_click_point(w, row, 1760, 1280)
+    assert p == pytest.approx(
+        (828 + (1543.8 + 0.7 * 144.1) / 2, 39 + (1192.9 + 19.05) / 2)
     )
 
 

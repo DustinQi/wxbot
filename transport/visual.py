@@ -1,0 +1,192 @@
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Callable
+from typing import Any
+
+from bridge.actions import QuoteTarget
+from bridge.dedupe import MessageTracker
+from bridge.layout import (
+    group_allowed,
+    mentions_bot,
+    normalize_text,
+    parse_group_title,
+    parse_messages,
+    preview_is_stale,
+    sidebar_preview,
+)
+from bridge.models import OcrRow
+from config import Config
+from transport.base import Message
+
+
+class VisualTransport:
+    _STALE_RETRY_SECONDS = 30.0
+
+    def __init__(
+        self,
+        *,
+        capture: Callable[[], Any],
+        ocr: Callable[[Any], list[OcrRow]],
+        image_size: Callable[[Any], tuple[int, int]],
+        tracker: MessageTracker,
+        sender: Any,
+        config: Config,
+        logger: logging.Logger,
+        refresh_chat: Callable[[], None] | None = None,
+        switch_chat_refresh: Callable[[], None] | None = None,
+    ) -> None:
+        self._capture = capture
+        self._ocr = ocr
+        self._image_size = image_size
+        self._tracker = tracker
+        self._sender = sender
+        self._config = config
+        self._logger = logger
+        self._refresh_chat = refresh_chat
+        self._switch_chat_refresh = switch_chat_refresh
+        self._current_group: str | None = None
+        self._stale_preview = ""
+        self._stale_attempts = 0
+        self._stale_warned = False
+        self._last_refresh_at = 0.0
+
+    @property
+    def active_group(self) -> str | None:
+        return self._current_group
+
+    def _next_stale_action(self, now: float) -> str | None:
+        if self._stale_attempts == 0:
+            return "scroll"
+        if self._stale_attempts == 1:
+            if self._switch_chat_refresh is not None:
+                return "switch"
+            if now - self._last_refresh_at >= self._STALE_RETRY_SECONDS:
+                return "scroll"
+            return None
+        if now - self._last_refresh_at >= self._STALE_RETRY_SECONDS:
+            if self._switch_chat_refresh is not None:
+                return "switch"
+            return "scroll"
+        return None
+
+    def poll(self) -> list[Message] | None:
+        image = self._capture()
+        if image is None:
+            self._logger.warning("capture returned no image")
+            return []
+
+        rows = self._ocr(image)
+        if not rows:
+            self._logger.warning("OCR returned no rows")
+            return []
+
+        width, height = self._image_size(image)
+        if width <= 0 or height <= 0:
+            self._logger.warning("invalid image size")
+            return []
+
+        config = self._config
+        title = parse_group_title(
+            rows, width, height, config.chat_pane_x_ratio
+        )
+        if not group_allowed(
+            title, config.allowed_groups, config.allowed_group_aliases
+        ):
+            self._logger.debug(
+                "ignoring non-whitelisted group: %r", title
+            )
+            return None
+
+        group_changed = (
+            self._current_group is not None
+            and self._current_group != title
+        )
+        messages = parse_messages(
+            rows, width, height, title, config.chat_pane_x_ratio
+        )
+        if self._refresh_chat is not None:
+            preview = sidebar_preview(
+                rows, title, width, height, config.chat_pane_x_ratio
+            )
+            if preview_is_stale(preview, messages):
+                self._current_group = title
+                content = normalize_text(preview)
+                if content != self._stale_preview:
+                    self._stale_preview = content
+                    self._stale_attempts = 0
+                    self._stale_warned = False
+                    self._last_refresh_at = 0.0
+                now = time.monotonic()
+                action = self._next_stale_action(now)
+                if action is not None:
+                    self._stale_attempts += 1
+                    self._last_refresh_at = now
+                    self._tracker.baseline(messages)
+                    if action == "scroll":
+                        self._logger.info(
+                            "chat pane stale (%s); refreshing",
+                            preview[:40],
+                        )
+                        self._refresh_chat()
+                    else:
+                        self._logger.info(
+                            "chat pane still stale (%s); switching chats "
+                            "to refresh",
+                            preview[:40],
+                        )
+                        if self._switch_chat_refresh is not None:
+                            self._switch_chat_refresh()
+                    return []
+                if not self._stale_warned:
+                    self._stale_warned = True
+                    self._logger.warning(
+                        "chat pane still stale (%s); continuing with "
+                        "current frame",
+                        preview[:40],
+                    )
+            else:
+                self._stale_preview = ""
+                self._stale_attempts = 0
+                self._stale_warned = False
+                self._last_refresh_at = 0.0
+
+        self._current_group = title
+        if group_changed:
+            self._tracker.baseline(messages)
+            self._logger.info(
+                "group changed to %s; baseline reset", title
+            )
+            return []
+
+        result: list[Message] = []
+        for message in self._tracker.observe(messages):
+            if message.direction != "in":
+                continue
+            result.append(
+                Message(
+                    group=message.group,
+                    sender=message.sender,
+                    text=message.text,
+                    is_at_me=mentions_bot(
+                        message.text,
+                        config.bot_nickname,
+                        config.bot_nickname_aliases,
+                    ),
+                    msg_ref=QuoteTarget(
+                        message.sender, message.text, message.y
+                    ),
+                )
+            )
+        return result
+
+    def send_text(self, group: str, text: str) -> bool:
+        return bool(self._sender.send_text(text))
+
+    def send_quote(
+        self, group: str, msg_ref: Any, text: str
+    ) -> bool:
+        if msg_ref is None:
+            return self.send_text(group, text)
+        return bool(self._sender.send_text(text, quote=msg_ref))

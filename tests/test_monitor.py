@@ -126,6 +126,7 @@ def make_monitor(
     env=None,
     quota=None,
     refresh_chat=None,
+    switch_chat_refresh=None,
 ):
     capture = FakeCapture(frames)
     chat = FakeChat(reply=reply, error=error)
@@ -145,6 +146,7 @@ def make_monitor(
         collector=collector,
         quota=quota,
         refresh_chat=refresh_chat,
+        switch_chat_refresh=switch_chat_refresh,
     )
     return Monitor(deps), capture, chat, sender
 
@@ -408,6 +410,73 @@ def test_monitor_refreshes_stale_chat_and_processes_after_refresh():
     assert chat.calls == []
     mon.tick()
     assert chat.calls == [("bot-test", "DustinQ", "新消息")]
+    assert sender.sent == ["你好呀"]
+
+
+def test_monitor_switches_chats_when_scroll_refresh_does_not_fix_stale():
+    refreshes = []
+    switches = []
+    sidebar = [
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow("DustinQ：@小齐哥 新消息", 235, 178, 300, 31),
+    ]
+    stale_frame = FakeImage(
+        [TITLE, *sidebar, *message_rows("hello", 300)]
+    )
+    refreshed_frame = FakeImage(
+        [
+            TITLE,
+            *sidebar,
+            *message_rows("hello", 300),
+            *message_rows("@小齐哥 新消息", 500),
+        ]
+    )
+    mon, _, chat, sender = make_monitor(
+        [stale_frame, stale_frame, refreshed_frame],
+        refresh_chat=lambda: refreshes.append(1),
+        switch_chat_refresh=lambda: switches.append(1),
+    )
+    mon.tick()
+    assert refreshes == [1]
+    assert switches == []
+    assert chat.calls == []
+    mon.tick()
+    assert switches == [1]
+    assert chat.calls == []
+    mon.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "新消息")]
+    assert sender.sent == ["你好呀"]
+
+
+def test_monitor_stops_blocking_when_stale_refresh_keeps_failing():
+    refreshes = []
+    switches = []
+    sidebar = [
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow("DustinQ：有别的事", 235, 178, 300, 31),
+    ]
+    first = FakeImage([TITLE, *sidebar, *message_rows("hello", 300)])
+    second = FakeImage([TITLE, *sidebar, *message_rows("hello", 300)])
+    third = FakeImage(
+        [
+            TITLE,
+            *sidebar,
+            *message_rows("hello", 300),
+            *message_rows("@小齐哥 测试", 500),
+        ]
+    )
+    mon, _, chat, sender = make_monitor(
+        [first, second, third],
+        refresh_chat=lambda: refreshes.append(1),
+        switch_chat_refresh=lambda: switches.append(1),
+    )
+    mon.tick()
+    mon.tick()
+    assert refreshes == [1]
+    assert switches == [1]
+    assert chat.calls == []
+    mon.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "测试")]
     assert sender.sent == ["你好呀"]
 
 

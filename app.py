@@ -140,6 +140,89 @@ def scroll_chat_to_bottom(window=None) -> None:
             pass
 
 
+def switch_chat_and_back(
+    fallback_chat: str,
+    chat_pane_x_ratio: float,
+    logger=None,
+) -> bool:
+    from bridge.layout import (
+        find_sidebar_chat_row,
+        normalize_group_name,
+        parse_group_title,
+    )
+    from bridge.window import image_to_screen
+
+    fallback = fallback_chat.strip()
+    if not fallback:
+        return False
+    window = find_wechat_window()
+    if window is None:
+        return False
+    activate_wechat()
+    set_minimized(window, False)
+    time.sleep(0.3)
+    image = capture_region_image(
+        window.x, window.y, window.width, window.height
+    )
+    rows = recognize(image)
+    width, height = image_size(image)
+    title = parse_group_title(rows, width, height, chat_pane_x_ratio)
+    if not title:
+        if logger is not None:
+            logger.warning("switch refresh skipped: group title not found")
+        return False
+    if normalize_group_name(title) == normalize_group_name(fallback):
+        if logger is not None:
+            logger.warning(
+                "switch refresh skipped: fallback chat is current group"
+            )
+        return False
+    fallback_row = find_sidebar_chat_row(
+        rows, fallback, width, chat_pane_x_ratio
+    )
+    if fallback_row is None:
+        if logger is not None:
+            logger.warning(
+                "switch refresh skipped: chat %r not found in sidebar",
+                fallback,
+            )
+        return False
+    fallback_x, fallback_y = image_to_screen(
+        window,
+        fallback_row.x + fallback_row.w / 2,
+        fallback_row.y + fallback_row.h / 2,
+        width,
+        height,
+    )
+    click_at(fallback_x, fallback_y)
+    time.sleep(0.6)
+
+    image = capture_region_image(
+        window.x, window.y, window.width, window.height
+    )
+    rows = recognize(image)
+    width, height = image_size(image)
+    title_row = find_sidebar_chat_row(
+        rows, title, width, chat_pane_x_ratio
+    )
+    if title_row is None:
+        if logger is not None:
+            logger.warning(
+                "switch refresh could not switch back to %r", title
+            )
+        return False
+    title_x, title_y = image_to_screen(
+        window,
+        title_row.x + title_row.w / 2,
+        title_row.y + title_row.h / 2,
+        width,
+        height,
+    )
+    click_at(title_x, title_y)
+    time.sleep(0.6)
+    return True
+
+
 def click_at(x: float, y: float) -> None:
     from Quartz import (
         CGEventCreateMouseEvent,
@@ -380,6 +463,18 @@ def build_monitor(
         primary_users=config.primary_users,
         logger=logger,
     )
+    refresh_chat = None
+    switch_refresh = None
+    if config.refresh_chat_on_stale:
+        refresh_chat = scroll_chat_to_bottom
+
+        def switch_refresh() -> None:
+            switch_chat_and_back(
+                config.refresh_fallback_chat,
+                config.chat_pane_x_ratio,
+                logger=logger,
+            )
+
     deps = MonitorDeps(
         capture=lambda: capture_current_window(logger),
         ocr=build_ocr(config, logger),
@@ -392,11 +487,8 @@ def build_monitor(
         sleep=time.sleep,
         collector=collector,
         quota=quota,
-        refresh_chat=(
-            scroll_chat_to_bottom
-            if config.refresh_chat_on_stale
-            else None
-        ),
+        refresh_chat=refresh_chat,
+        switch_chat_refresh=switch_refresh,
     )
     monitor = Monitor(deps)
     scheduler = None

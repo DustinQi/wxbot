@@ -44,11 +44,24 @@ class QuoteTarget:
     y: float
 
 
+def _label_matches(text: str, label: str) -> bool:
+    normalized = normalize_text(text)
+    if normalized == label:
+        return True
+    return (
+        normalized.endswith(label)
+        and len(normalized) <= len(label) + 2
+    )
+
+
 def find_quote_menu_item(rows: Sequence[OcrRow]) -> OcrRow | None:
+    fallback: OcrRow | None = None
     for row in rows:
         if normalize_text(row.text) == "引用":
             return row
-    return None
+        if fallback is None and _label_matches(row.text, "引用"):
+            fallback = row
+    return fallback
 
 
 def _text_matches(target: str, row_text: str) -> bool:
@@ -124,15 +137,21 @@ def find_send_button(
     input_top: float | None = None,
     min_x: float | None = None,
 ) -> OcrRow | None:
+    fallback: OcrRow | None = None
     for row in rows:
-        if normalize_text(row.text) != "发送":
+        normalized = normalize_text(row.text)
+        exact = normalized == "发送"
+        if not exact and not _label_matches(row.text, "发送"):
             continue
         if input_top is not None and row.y < input_top:
             continue
         if min_x is not None and row.x + row.w / 2 < min_x:
             continue
-        return row
-    return None
+        if exact:
+            return row
+        if fallback is None:
+            fallback = row
+    return fallback
 
 
 def input_click_point(window: WindowInfo) -> tuple[float, float]:
@@ -148,9 +167,14 @@ def send_button_click_point(
     image_width: int,
     image_height: int,
 ) -> tuple[float, float]:
+    normalized = normalize_text(row.text)
+    offset_ratio = 0.5
+    if normalized != "发送" and normalized.endswith("发送"):
+        extra = len(normalized) - len("发送")
+        offset_ratio = min(0.85, 0.65 + 0.05 * extra)
     return image_to_screen(
         window,
-        row.x + row.w / 2,
+        row.x + row.w * offset_ratio,
         row.y + row.h / 2,
         image_width,
         image_height,

@@ -57,6 +57,7 @@ class Config:
     web_search_timeout_seconds: float
     web_search_max_rounds: int
     refresh_chat_on_stale: bool
+    refresh_fallback_chat: str
     max_reply_chars: int
     send_settle_seconds: float
     debug_save_captures: bool
@@ -223,6 +224,9 @@ def load_config(env: Mapping[str, str]) -> Config:
         web_search_max_rounds=_int(env, "WEB_SEARCH_MAX_ROUNDS", 3),
         refresh_chat_on_stale=_bool(
             env, "REFRESH_CHAT_ON_STALE", True
+        ),
+        refresh_fallback_chat=_str(
+            env, "REFRESH_FALLBACK_CHAT", "DustinQ"
         ),
         max_reply_chars=_int(env, "MAX_REPLY_CHARS", 800),
         send_settle_seconds=_float(env, "SEND_SETTLE_SECONDS", 0.8, minimum=0.0),

@@ -95,6 +95,7 @@ def test_web_search_config_defaults():
     assert cfg.web_search_timeout_seconds == 8
     assert cfg.web_search_max_rounds == 3
     assert cfg.refresh_chat_on_stale is True
+    assert cfg.refresh_fallback_chat == "DustinQ"
 
 
 def test_lists_are_split_and_trimmed():

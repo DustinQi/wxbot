@@ -1,4 +1,5 @@
 from bridge.layout import (
+    find_sidebar_chat_row,
     group_allowed,
     has_mention_content,
     mentions_bot,
@@ -207,3 +208,51 @@ def test_preview_is_stale_compares_recent_messages():
     assert not preview_is_stale("@小齐哥 合肥明天", [old, new])
     assert not preview_is_stale("[图片]", [old])
     assert not preview_is_stale("a", [old])
+
+
+def test_preview_is_stale_matches_multiline_message_first_paragraph():
+    messages = [
+        ParsedMessage(
+            "bot-test", "", "@DustinQ 合肥明天", "out", 0, 100
+        ),
+        ParsedMessage(
+            "bot-test", "DustinQ", "@小齐哥 比亚迪最近有什么新闻吗", "in",
+            1, 400,
+        ),
+        ParsedMessage(
+            "bot-test",
+            "",
+            "我查了一下，搜到的多是官网、汽车之家这类页面",
+            "out",
+            2,
+            500,
+        ),
+        ParsedMessage(
+            "bot-test", "", "目前能确认的只是一条日期", "out", 3, 620
+        ),
+        ParsedMessage(
+            "bot-test", "", "你想了解哪方面？", "out", 4, 740
+        ),
+        ParsedMessage(
+            "bot-test",
+            "",
+            "DustinQ：@小齐哥 比亚迪最近有什么新闻吗",
+            "out",
+            5,
+            850,
+        ),
+    ]
+    assert not preview_is_stale("我查了一下，搜到的多是官网", messages)
+    assert preview_is_stale("新来的消息", messages)
+
+
+def test_find_sidebar_chat_row_matches_title_only():
+    rows = [
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow("DustinQ：@小齐哥 比亚迪", 235, 178, 300, 31),
+        OcrRow("今年一起发大财 。", 235, 260, 232, 33),
+        OcrRow("DustinQ", 235, 526, 107, 28),
+    ]
+    assert find_sidebar_chat_row(rows, "DustinQ", 1760, 0.32).y == 526
+    assert find_sidebar_chat_row(rows, "今年一起发大财", 1760, 0.32).y == 260
+    assert find_sidebar_chat_row(rows, "不存在", 1760, 0.32) is None

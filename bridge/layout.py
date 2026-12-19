@@ -161,6 +161,28 @@ def sidebar_preview(
     return text.rstrip("…⋯.。 ").strip()
 
 
+def find_sidebar_chat_row(
+    rows: Sequence[OcrRow],
+    title: str,
+    image_width: float,
+    chat_pane_x_ratio: float,
+) -> OcrRow | None:
+    chat_left = image_width * chat_pane_x_ratio
+    normalized_title = normalize_group_name(title)
+    if not normalized_title:
+        return None
+    candidates = [
+        row
+        for row in rows
+        if row.x < chat_left
+        and row.text.strip()
+        and normalize_group_name(row.text) == normalized_title
+    ]
+    if not candidates:
+        return None
+    return min(candidates, key=lambda row: (row.y, row.x))
+
+
 def preview_is_stale(
     preview: str, messages: Sequence[ParsedMessage]
 ) -> bool:
@@ -171,15 +193,15 @@ def preview_is_stale(
         or content.startswith("［")
     ):
         return False
-    recent = [
+    visible = [
         normalize_text(message.text)
-        for message in messages[-2:]
+        for message in messages
         if message.text.strip()
     ]
-    if not recent:
+    if not visible:
         return True
     return not any(
-        content in text or text in content for text in recent
+        content in text or text in content for text in visible
     )
 
 

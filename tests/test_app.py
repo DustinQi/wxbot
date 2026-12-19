@@ -38,6 +38,88 @@ def test_build_monitor_returns_monitor_and_scheduler(tmp_path, monkeypatch):
     assert scheduler is None
 
 
+def test_switch_chat_and_back_clicks_fallback_then_group(monkeypatch):
+    import app as app_module
+    from bridge.models import OcrRow
+    from bridge.window import WindowInfo
+
+    class FakeImage:
+        def __init__(self, rows):
+            self.rows = rows
+
+    window = WindowInfo(1, 0.0, 0.0, 880.0, 640.0)
+    rows = [
+        OcrRow("bot-test（2）", 697, 42, 163, 30),
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow("DustinQ", 235, 526, 107, 28),
+    ]
+    captures = iter([FakeImage(rows), FakeImage(rows)])
+    clicks = []
+    monkeypatch.setattr(
+        app_module, "find_wechat_window", lambda: window
+    )
+    monkeypatch.setattr(app_module, "activate_wechat", lambda: None)
+    monkeypatch.setattr(
+        app_module, "set_minimized", lambda window, flag: None
+    )
+    monkeypatch.setattr(
+        app_module,
+        "capture_region_image",
+        lambda *args: next(captures),
+    )
+    monkeypatch.setattr(app_module, "recognize", lambda image: image.rows)
+    monkeypatch.setattr(
+        app_module, "image_size", lambda image: (1760, 1280)
+    )
+    monkeypatch.setattr(
+        app_module, "click_at", lambda x, y: clicks.append((x, y))
+    )
+    monkeypatch.setattr(app_module.time, "sleep", lambda seconds: None)
+
+    assert app_module.switch_chat_and_back("DustinQ", 0.32) is True
+    assert len(clicks) == 2
+    assert clicks[0] == pytest.approx((144.25, 270.0))
+    assert clicks[1] == pytest.approx((145.0, 75.25))
+
+
+def test_switch_chat_and_back_skips_when_fallback_missing(monkeypatch):
+    import app as app_module
+    from bridge.models import OcrRow
+    from bridge.window import WindowInfo
+
+    class FakeImage:
+        def __init__(self, rows):
+            self.rows = rows
+
+    window = WindowInfo(1, 0.0, 0.0, 880.0, 640.0)
+    rows = [
+        OcrRow("bot-test（2）", 697, 42, 163, 30),
+        OcrRow("bot-test", 235, 137, 110, 27),
+    ]
+    clicks = []
+    monkeypatch.setattr(app_module, "find_wechat_window", lambda: window)
+    monkeypatch.setattr(app_module, "activate_wechat", lambda: None)
+    monkeypatch.setattr(
+        app_module, "set_minimized", lambda window, flag: None
+    )
+    monkeypatch.setattr(
+        app_module,
+        "capture_region_image",
+        lambda *args: FakeImage(rows),
+    )
+    monkeypatch.setattr(app_module, "recognize", lambda image: image.rows)
+    monkeypatch.setattr(
+        app_module, "image_size", lambda image: (1760, 1280)
+    )
+    monkeypatch.setattr(
+        app_module, "click_at", lambda x, y: clicks.append((x, y))
+    )
+    monkeypatch.setattr(app_module.time, "sleep", lambda seconds: None)
+
+    assert app_module.switch_chat_and_back("DustinQ", 0.32) is False
+    assert clicks == []
+
+
 def test_load_persona_drops_placeholders(tmp_path):
     path = tmp_path / "persona.md"
     path.write_text(
