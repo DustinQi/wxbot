@@ -223,6 +223,50 @@ def switch_chat_and_back(
     return True
 
 
+def focus_chat(
+    target: str,
+    chat_pane_x_ratio: float,
+    logger=None,
+) -> bool:
+    from bridge.layout import find_sidebar_chat_row
+    from bridge.window import image_to_screen
+
+    target = target.strip()
+    if not target:
+        return False
+    window = find_wechat_window()
+    if window is None:
+        return False
+    activate_wechat()
+    set_minimized(window, False)
+    time.sleep(0.3)
+    image = capture_region_image(
+        window.x, window.y, window.width, window.height
+    )
+    rows = recognize(image)
+    width, height = image_size(image)
+    row = find_sidebar_chat_row(
+        rows, target, width, chat_pane_x_ratio
+    )
+    if row is None:
+        if logger is not None:
+            logger.warning(
+                "auto-focus skipped: chat %r not found in sidebar",
+                target,
+            )
+        return False
+    x, y = image_to_screen(
+        window,
+        row.x + row.w / 2,
+        row.y + row.h / 2,
+        width,
+        height,
+    )
+    click_at(x, y)
+    time.sleep(0.5)
+    return True
+
+
 def click_at(x: float, y: float) -> None:
     from Quartz import (
         CGEventCreateMouseEvent,
@@ -475,6 +519,17 @@ def build_monitor(
                 logger=logger,
             )
 
+    focus_chat_cb = None
+    if config.auto_focus_chat:
+        auto_focus_target = config.auto_focus_chat
+
+        def focus_chat_cb() -> bool:
+            return focus_chat(
+                auto_focus_target,
+                config.chat_pane_x_ratio,
+                logger=logger,
+            )
+
     deps = MonitorDeps(
         capture=lambda: capture_current_window(logger),
         ocr=build_ocr(config, logger),
@@ -489,6 +544,7 @@ def build_monitor(
         quota=quota,
         refresh_chat=refresh_chat,
         switch_chat_refresh=switch_refresh,
+        focus_chat=focus_chat_cb,
     )
     monitor = Monitor(deps)
     scheduler = None

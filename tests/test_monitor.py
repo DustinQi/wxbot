@@ -1,3 +1,5 @@
+from types import SimpleNamespace
+
 from bridge.dedupe import MessageTracker
 from bridge.models import OcrRow
 from bridge.monitor import Monitor, MonitorDeps
@@ -127,6 +129,7 @@ def make_monitor(
     quota=None,
     refresh_chat=None,
     switch_chat_refresh=None,
+    focus_chat=None,
 ):
     capture = FakeCapture(frames)
     chat = FakeChat(reply=reply, error=error)
@@ -147,6 +150,7 @@ def make_monitor(
         quota=quota,
         refresh_chat=refresh_chat,
         switch_chat_refresh=switch_chat_refresh,
+        focus_chat=focus_chat,
     )
     return Monitor(deps), capture, chat, sender
 
@@ -574,3 +578,77 @@ def test_quota_notice_disabled_sends_nothing():
     mon.tick()
     assert chat.calls == []
     assert sender.sent == []
+
+
+def test_monitor_focuses_configured_chat_when_no_group_active():
+    focuses = []
+    empty_frame = FakeImage([OcrRow("bot-test", 235, 137, 110, 27)])
+    mon, _, chat, sender = make_monitor(
+        [empty_frame, frame()],
+        focus_chat=lambda: focuses.append(1) or True,
+    )
+    mon.tick()
+    assert focuses == [1]
+    assert chat.calls == []
+    mon.tick()
+    assert focuses == [1]
+    assert chat.calls == []
+    assert sender.sent == []
+
+
+def test_monitor_retries_focus_with_cooldown(monkeypatch):
+    import transport.visual as visual_module
+
+    now = {"value": 100.0}
+    monkeypatch.setattr(
+        visual_module,
+        "time",
+        SimpleNamespace(monotonic=lambda: now["value"]),
+    )
+    focuses = []
+    empty_frame = FakeImage([OcrRow("bot-test", 235, 137, 110, 27)])
+    mon, _, _, _ = make_monitor(
+        [empty_frame, empty_frame, empty_frame],
+        focus_chat=lambda: focuses.append(now["value"]) or False,
+    )
+    mon.tick()
+    mon.tick()
+    assert focuses == [100.0]
+    now["value"] += 6.0
+    mon.tick()
+    assert focuses == [100.0, 106.0]
+
+
+def test_monitor_does_not_focus_after_whitelisted_group_seen():
+    focuses = []
+    other_title = OcrRow("文件传输助手", 697, 92, 163, 33)
+    mon, _, _, _ = make_monitor(
+        [
+            frame(),
+            frame(message_rows("@小齐哥 测试", 300), title=other_title),
+        ],
+        focus_chat=lambda: focuses.append(1) or True,
+    )
+    mon.tick()
+    mon.tick()
+    assert focuses == []
+
+
+def test_monitor_focuses_when_other_chat_open_before_whitelist_seen():
+    focuses = []
+    other_title = OcrRow("文件传输助手", 697, 92, 163, 33)
+    mon, _, chat, sender = make_monitor(
+        [
+            frame(title=other_title),
+            frame(),
+            frame(message_rows("@小齐哥 测试", 500)),
+        ],
+        focus_chat=lambda: focuses.append(1) or True,
+    )
+    mon.tick()
+    assert focuses == [1]
+    assert chat.calls == []
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "测试")]
+    assert sender.sent == ["你好呀"]

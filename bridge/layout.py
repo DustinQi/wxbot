@@ -9,6 +9,17 @@ from bridge.models import Direction, OcrRow, ParsedMessage
 _WHITESPACE_RE = re.compile(r"[\s​-‍﻿]+")
 _MEMBER_COUNT_RE = re.compile(r"[（(]\s*\d+\s*[)）]\s*$")
 _TIMESTAMP_RE = re.compile(r"^\d{1,2}:\d{2}[.。·,，、]*$")
+_SIDEBAR_TIME_RE = re.compile(
+    r"[.。·:：\s]*"
+    r"(?:"
+    r"昨天(?:\s*\d{1,2}[:：]\d{2})?|"
+    r"前天(?:\s*\d{1,2}[:：]\d{2})?|"
+    r"星期[一二三四五六日天]|周[一二三四五六日天]|"
+    r"(?:上午|下午|凌晨|早上|晚上|中午)?\s*\d{1,2}[:：]\d{2}|"
+    r"\d{1,2}月\d{1,2}日|"
+    r"\d{1,4}[/-]\d{1,2}(?:[/-]\d{1,2})?"
+    r")\s*$"
+)
 _SYSTEM_MARKERS = (
     "修改群名",
     "加入了群聊",
@@ -87,6 +98,18 @@ def normalize_group_name(title: str) -> str:
     return normalized
 
 
+def _strip_sidebar_time(text: str) -> str:
+    normalized = unicodedata.normalize("NFKC", text).strip()
+    return _SIDEBAR_TIME_RE.sub("", normalized).strip()
+
+
+def sidebar_chat_matches(row_text: str, title: str) -> bool:
+    target = normalize_group_name(title)
+    if not target:
+        return False
+    return normalize_group_name(_strip_sidebar_time(row_text)) == target
+
+
 def group_allowed(
     title: str, allowed: Sequence[str], aliases: Sequence[str] = ()
 ) -> bool:
@@ -131,12 +154,11 @@ def sidebar_preview(
     sidebar = [
         row for row in rows if row.x < chat_left and row.text.strip()
     ]
-    normalized_title = normalize_group_name(title)
     title_row = next(
         (
             row
             for row in sorted(sidebar, key=lambda item: item.y)
-            if normalize_group_name(row.text) == normalized_title
+            if sidebar_chat_matches(row.text, title)
         ),
         None,
     )
@@ -176,7 +198,7 @@ def find_sidebar_chat_row(
         for row in rows
         if row.x < chat_left
         and row.text.strip()
-        and normalize_group_name(row.text) == normalized_title
+        and sidebar_chat_matches(row.text, normalized_title)
     ]
     if not candidates:
         return None

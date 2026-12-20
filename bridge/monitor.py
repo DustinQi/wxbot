@@ -37,6 +37,7 @@ class MonitorDeps:
     quota: QuotaStore | None = None
     refresh_chat: Callable[[], None] | None = None
     switch_chat_refresh: Callable[[], None] | None = None
+    focus_chat: Callable[[], bool] | None = None
 
 
 class Monitor:
@@ -52,6 +53,7 @@ class Monitor:
             logger=deps.logger,
             refresh_chat=deps.refresh_chat,
             switch_chat_refresh=deps.switch_chat_refresh,
+            focus_chat=deps.focus_chat,
         )
         self._runtime = BotRuntime(
             transport=self._transport,

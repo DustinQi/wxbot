@@ -23,6 +23,7 @@ from transport.base import Message
 
 class VisualTransport:
     _STALE_RETRY_SECONDS = 30.0
+    _FOCUS_RETRY_SECONDS = 5.0
 
     def __init__(
         self,
@@ -36,6 +37,7 @@ class VisualTransport:
         logger: logging.Logger,
         refresh_chat: Callable[[], None] | None = None,
         switch_chat_refresh: Callable[[], None] | None = None,
+        focus_chat: Callable[[], bool] | None = None,
     ) -> None:
         self._capture = capture
         self._ocr = ocr
@@ -46,7 +48,11 @@ class VisualTransport:
         self._logger = logger
         self._refresh_chat = refresh_chat
         self._switch_chat_refresh = switch_chat_refresh
+        self._focus_chat = focus_chat
         self._current_group: str | None = None
+        self._saw_allowed_group = False
+        self._last_focus_at: float | None = None
+        self._focus_warned = False
         self._stale_preview = ""
         self._stale_attempts = 0
         self._stale_warned = False
@@ -55,6 +61,28 @@ class VisualTransport:
     @property
     def active_group(self) -> str | None:
         return self._current_group
+
+    def _maybe_focus(self) -> None:
+        if self._focus_chat is None or self._saw_allowed_group:
+            return
+        now = time.monotonic()
+        if (
+            self._last_focus_at is not None
+            and now - self._last_focus_at < self._FOCUS_RETRY_SECONDS
+        ):
+            return
+        self._last_focus_at = now
+        self._logger.info(
+            "no whitelisted group active; attempting auto-focus"
+        )
+        if self._focus_chat():
+            self._focus_warned = False
+            self._logger.info("auto-focus click sent")
+        elif not self._focus_warned:
+            self._focus_warned = True
+            self._logger.warning(
+                "auto-focus did not find target chat; will retry"
+            )
 
     def _next_stale_action(self, now: float) -> str | None:
         if self._stale_attempts == 0:
@@ -97,7 +125,9 @@ class VisualTransport:
             self._logger.debug(
                 "ignoring non-whitelisted group: %r", title
             )
+            self._maybe_focus()
             return None
+        self._saw_allowed_group = True
 
         group_changed = (
             self._current_group is not None

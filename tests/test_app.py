@@ -137,3 +137,111 @@ def test_load_persona_drops_placeholders(tmp_path):
     assert "你是小齐哥" in persona
     assert "不冒充大号" in persona
     assert "待补充" not in persona
+
+
+def test_focus_chat_clicks_sidebar_row(monkeypatch):
+    import app as app_module
+    from bridge.models import OcrRow
+    from bridge.window import WindowInfo
+
+    class FakeImage:
+        def __init__(self, rows):
+            self.rows = rows
+
+    window = WindowInfo(1, 0.0, 0.0, 880.0, 640.0)
+    rows = [
+        OcrRow("bot-test2", 235, 400, 110, 27),
+        OcrRow("bot-test", 235, 137, 110, 27),
+    ]
+    clicks = []
+    monkeypatch.setattr(app_module, "find_wechat_window", lambda: window)
+    monkeypatch.setattr(app_module, "activate_wechat", lambda: None)
+    monkeypatch.setattr(
+        app_module, "set_minimized", lambda window, flag: None
+    )
+    monkeypatch.setattr(
+        app_module,
+        "capture_region_image",
+        lambda *args: FakeImage(rows),
+    )
+    monkeypatch.setattr(app_module, "recognize", lambda image: image.rows)
+    monkeypatch.setattr(
+        app_module, "image_size", lambda image: (1760, 1280)
+    )
+    monkeypatch.setattr(
+        app_module, "click_at", lambda x, y: clicks.append((x, y))
+    )
+    monkeypatch.setattr(app_module.time, "sleep", lambda seconds: None)
+
+    assert app_module.focus_chat("bot-test", 0.32) is True
+    assert len(clicks) == 1
+    assert clicks[0] == pytest.approx((145.0, 75.25))
+
+
+def test_focus_chat_returns_false_when_target_missing(monkeypatch):
+    import app as app_module
+    from bridge.models import OcrRow
+    from bridge.window import WindowInfo
+
+    class FakeImage:
+        def __init__(self, rows):
+            self.rows = rows
+
+    window = WindowInfo(1, 0.0, 0.0, 880.0, 640.0)
+    rows = [OcrRow("bot-test2", 235, 400, 110, 27)]
+    clicks = []
+    monkeypatch.setattr(app_module, "find_wechat_window", lambda: window)
+    monkeypatch.setattr(app_module, "activate_wechat", lambda: None)
+    monkeypatch.setattr(
+        app_module, "set_minimized", lambda window, flag: None
+    )
+    monkeypatch.setattr(
+        app_module,
+        "capture_region_image",
+        lambda *args: FakeImage(rows),
+    )
+    monkeypatch.setattr(app_module, "recognize", lambda image: image.rows)
+    monkeypatch.setattr(
+        app_module, "image_size", lambda image: (1760, 1280)
+    )
+    monkeypatch.setattr(
+        app_module, "click_at", lambda x, y: clicks.append((x, y))
+    )
+    monkeypatch.setattr(app_module.time, "sleep", lambda seconds: None)
+
+    assert app_module.focus_chat("bot-test", 0.32) is False
+    assert clicks == []
+
+
+def test_build_monitor_wires_auto_focus_chat(tmp_path, monkeypatch):
+    import app as app_module
+
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "false",
+            "AUTO_FOCUS_CHAT": "bot-test",
+        }
+    )
+    monitor, _ = build_monitor(config, logging.getLogger("test"))
+    calls = []
+    monkeypatch.setattr(
+        app_module,
+        "focus_chat",
+        lambda target, ratio, logger=None: calls.append(
+            (target, ratio)
+        )
+        or True,
+    )
+    assert monitor._transport._focus_chat() is True
+    assert calls == [("bot-test", 0.32)]
+
+
+def test_build_monitor_disables_auto_focus_when_unset(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    config = load_config({**BASE, "LEARNING_ENABLED": "false"})
+    monitor, _ = build_monitor(config, logging.getLogger("test"))
+    assert monitor._transport._focus_chat is None

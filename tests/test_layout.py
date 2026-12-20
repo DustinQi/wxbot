@@ -256,3 +256,28 @@ def test_find_sidebar_chat_row_matches_title_only():
     assert find_sidebar_chat_row(rows, "DustinQ", 1760, 0.32).y == 526
     assert find_sidebar_chat_row(rows, "今年一起发大财", 1760, 0.32).y == 260
     assert find_sidebar_chat_row(rows, "不存在", 1760, 0.32) is None
+
+
+def test_find_sidebar_chat_row_matches_merged_timestamp_suffix():
+    rows = [
+        OcrRow("今年一起发大财.昨天14:46", 235, 522, 345, 30),
+        OcrRow("bot-test11:01", 235, 658, 180, 27),
+    ]
+    row = find_sidebar_chat_row(rows, "今年一起发大财💸", 1760, 0.32)
+    assert row is not None and row.y == 522
+    assert find_sidebar_chat_row(rows, "bot-test", 1760, 0.32).y == 658
+
+
+def test_find_sidebar_chat_row_rejects_prefix_only_match():
+    rows = [OcrRow("bot-test2", 235, 137, 110, 27)]
+    assert find_sidebar_chat_row(rows, "bot-test", 1760, 0.32) is None
+
+
+def test_sidebar_preview_finds_merged_timestamp_title_row():
+    rows = [
+        OcrRow("今年一起发大财.昨天14:46", 235, 522, 345, 30),
+        OcrRow("DustinQ：新消息", 235, 564, 300, 31),
+    ]
+    assert sidebar_preview(
+        rows, "今年一起发大财", 1760, 1280, 0.32
+    ) == "新消息"

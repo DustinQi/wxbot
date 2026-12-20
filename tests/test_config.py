@@ -98,6 +98,12 @@ def test_web_search_config_defaults():
     assert cfg.refresh_fallback_chat == "DustinQ"
 
 
+def test_auto_focus_chat_config():
+    assert load_config(BASE).auto_focus_chat == ""
+    cfg = load_config({**BASE, "AUTO_FOCUS_CHAT": " bot-test "})
+    assert cfg.auto_focus_chat == "bot-test"
+
+
 def test_lists_are_split_and_trimmed():
     cfg = load_config(
         {
