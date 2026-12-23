@@ -105,6 +105,32 @@ def test_prompt_uses_roster_provider(tmp_path):
     assert "巴子" in prompt
 
 
+def test_prompt_keeps_boundaries_when_style_is_long(tmp_path):
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    persona = (root / "prompts" / "persona.md").read_text(encoding="utf-8")
+    system = (root / "prompts" / "system.md").read_text(encoding="utf-8")
+    store = ProfileStore(str(tmp_path), 50, 2000)
+    store.merge(
+        "家庭群",
+        {"members": {"张三": {"summary": "摘要" * 400, "facts": []}}},
+    )
+    builder = PromptBuilder(
+        persona,
+        system,
+        lambda group: "梗" * 1200,
+        store,
+        max_chars=3000,
+    )
+    prompt = builder.build("家庭群", "张三")
+    assert len(prompt) <= 3000
+    assert "行为边界" in prompt
+    assert "六耳猕猴" in prompt
+    assert "外貌、家人、隐私" in prompt
+    assert "不泄露画像" in prompt
+
+
 def test_prompt_respects_max_chars(tmp_path):
     store = make_store(tmp_path)
     builder = PromptBuilder(

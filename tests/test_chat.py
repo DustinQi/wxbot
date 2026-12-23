@@ -66,6 +66,9 @@ def test_fallback_system_prompt_uses_new_persona():
     assert "真实群成员" in FALLBACK_SYSTEM or "诗人" in FALLBACK_SYSTEM
     assert "机器人" in FALLBACK_SYSTEM
     assert "AI 助手" not in FALLBACK_SYSTEM
+    assert "外貌、家人、隐私" in FALLBACK_SYSTEM
+    assert "不编造" in FALLBACK_SYSTEM
+    assert "不泄露" in FALLBACK_SYSTEM
 
 
 def test_error_notice_disabled_returns_none():
@@ -116,6 +119,8 @@ def test_chat_uses_prompt_builder():
 
 
 def test_chat_falls_back_when_prompt_builder_fails():
+    from core.chat import FALLBACK_SYSTEM
+
     fake = FakeDeepSeek("ok")
     mem = GroupMemory(2, 30, clock=lambda: 0.0)
     logger = RecordingLogger()
@@ -127,5 +132,5 @@ def test_chat_falls_back_when_prompt_builder_fails():
     )
     result = svc.handle_group_message("g1", "Alice", "你好")
     assert result.reply == "ok"
-    assert fake.last_messages[0]["content"]
+    assert fake.last_messages[0]["content"] == FALLBACK_SYSTEM
     assert logger.calls

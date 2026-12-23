@@ -26,7 +26,7 @@
   - 仓库在 `/Volumes/work/repo/wxbot`，Python 3.11 framework/venv 与
     `WeChat.app` 从宿主复制；WeChat 已从宿主退出并登录同一小号（小齐哥）。
   - LaunchAgent `~/Library/LaunchAgents/com.wxbot.plist` → `run.sh`，KeepAlive；
-    当前 PID 24567（2026-12-23 13:10 部署新人设与混合风格学习后重启，实际以 guest
+    当前 PID 24630（2026-12-23 13:16 代码审查修复后重启，实际以 guest
     `launchctl print gui/501/com.wxbot` 或 `runtime/wxbot.lock` 为准），监视 `bot-test` 群。
   - TCC 已通过 guest 系统弹窗授权：屏幕录制 + 辅助功能（`python3`，client
     `/Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11`）。
@@ -42,11 +42,13 @@
     日志出现 `no whitelisted group active; attempting auto-focus` →
     `auto-focus click sent`，约 2s 后 OCR 群名恢复 `bot-test`，`guest_health.py`
     `ok=true`；运行中再手动切走不会被抢回（仅在首次进入白名单群前尝试聚焦）。
-  - 2026-12-23 人设/混合风格学习上线：全量测试 **238 passed, 2 skipped**；
+  - 2026-12-23 人设/混合风格学习上线：全量测试 **239 passed, 2 skipped**；
     guest 完整 system prompt 长度 2313/3000，含 1992/诗人/六耳猕猴/毒舌/人设优先/
-    群内语言参考；13:10 重新生成的 bot-test 群内语言参考 830 字（无机器人/AI 措辞），
-    bot 重启后 `guest_health.py` `ok=true`。
-  - 测试：`./venv/bin/pytest -q` → **238 passed, 2 skipped**（含 Transport 抽象、
+    群内语言参考/行为边界/不泄露画像；13:10 重新生成的 bot-test 群内语言参考 830 字
+    （无机器人/AI 措辞），bot 重启后 `guest_health.py` `ok=true`。
+  - 2026-12-23 审查修复：`FALLBACK_SYSTEM` 补齐毒舌/隐私/不编造边界；`PromptBuilder`
+    超长时优先裁剪群内语言参考与资料段，保证行为边界不被截断；新增相应测试。
+  - 测试：`./venv/bin/pytest -q` → **239 passed, 2 skipped**（含 Transport 抽象、
     自动聚焦兜底、侧边栏时间后缀匹配、新人设提示词、混合风格学习、guest OCR 兼容、
     心跳健康检查）。
 - 已实现 Transport 抽象：`transport/base.py`（`Message` / `Transport`）、
@@ -73,7 +75,8 @@
     新增 `parse_group_corpus()`，`tools/build_style.py` 同步；`STYLE_ENABLED` 保持 true。
   - 已清除 bot-test 旧冷淡风 `runtime/style/bot-test-b43b1a/profile.md` 并清空
     `learning_state.json` 的 `last_style_ts`，13:10 用新提示词重新生成群内语言参考
-    （830 字，profile 文件已保留旧风格 history 备份在 `runtime/style/*/history/`）。
+    （830 字）。旧 profile 已直接删除，未生成 history 备份（先删后强制生成绕过了
+    `write_style_profile` 的 history 归档；如需旧冷淡风只能重建）。
 - 当前待办/注意：
   - 当前窗口在 `bot-test`；按专家建议稳定运行一周后再切家庭群；切回家庭群时
     把 `runtime/learning_state.json` 中家庭群 `warmup_started_at` 重置到切回时刻，

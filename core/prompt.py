@@ -83,7 +83,16 @@ class PromptBuilder:
         if len(text) > self._max_chars and profile:
             short = profile.split("\n")[0]
             index = parts.index(profile_section)
-            parts[index] = f"提问者资料：\n{short}"
+            profile_section = f"提问者资料：\n{short}"
+            parts[index] = profile_section
+            text = self._join(parts)
+
+        if len(text) > self._max_chars and style_section:
+            parts.remove(style_section)
+            text = self._join(parts)
+
+        if len(text) > self._max_chars and profile_section:
+            parts.remove(profile_section)
             text = self._join(parts)
 
         return text[: self._max_chars]
