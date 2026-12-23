@@ -77,6 +77,9 @@
     `learning_state.json` 的 `last_style_ts`，13:10 用新提示词重新生成群内语言参考
     （830 字）。旧 profile 已直接删除，未生成 history 备份（先删后强制生成绕过了
     `write_style_profile` 的 history 归档；如需旧冷淡风只能重建）。
+- 分支与状态：当前在 `main`（最新提交 `a25355b`）；`feature/wxbot-macos-bot` 已于
+  2026-12-23 本地快进合并到 `main` 并删除本地 feature 分支；`main` 领先
+  `origin/main` 30 个提交，尚未推送。
 - 当前待办/注意：
   - 当前窗口在 `bot-test`；按专家建议稳定运行一周后再切家庭群；切回家庭群时
     把 `runtime/learning_state.json` 中家庭群 `warmup_started_at` 重置到切回时刻，
@@ -94,7 +97,12 @@
   - 宿主 LaunchAgent 的 VM 启动依赖宿主登录会话；宿主注销会停止 VM。
   - 2026-12-23 人设调整后尚未在 `bot-test` 实机验证新回复口吻（待用户发
     `@小齐哥 你是谁` 等测试消息）；`dq_bot_advise.txt` 留在根目录未入库。
-  - 自动聚焦兜底已提交 `8594300`；2026-12-23 人设与混合风格学习改动已提交（见 git log）。
+  - 自动聚焦兜底已提交 `8594300`；2026-12-23 人设与混合风格学习改动已提交（见 git log），
+    已合并到 `main`（`a25355b`）。
+  - 代码审查遗留 minor（未阻塞，待补测试）：
+    - `tests/test_style.py` 补非 force 场景（清空水位且无消息、空白 LLM 输出）测试。
+    - `tests/test_style.py` 补非 force 门槛对非 primary 成员的计数测试。
+    - 补 `app.load_system_prompt()` OSError 兜底与 `tools/build_style.py` CLI 解析测试。
   - 旧视觉 RPA 相关文档见下方历史记录（2026-12-14）。
 
 ---
