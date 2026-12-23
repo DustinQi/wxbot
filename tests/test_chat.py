@@ -55,8 +55,17 @@ def test_error_returns_notice_when_enabled():
         FailingDeepSeek(), GroupMemory(2, 30), "sys", error_notice_in_group=True
     )
     result = svc.handle_group_message("g1", "Alice", "hi")
-    assert result.reply == "AI 暂时不可用，请稍后再试"
+    assert result.reply == "小齐哥暂时走神了，稍后再聊"
     assert result.error is not None
+
+
+def test_fallback_system_prompt_uses_new_persona():
+    from core.chat import FALLBACK_SYSTEM
+
+    assert "小齐哥" in FALLBACK_SYSTEM
+    assert "真实群成员" in FALLBACK_SYSTEM or "诗人" in FALLBACK_SYSTEM
+    assert "机器人" in FALLBACK_SYSTEM
+    assert "AI 助手" not in FALLBACK_SYSTEM
 
 
 def test_error_notice_disabled_returns_none():

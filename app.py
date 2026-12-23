@@ -66,7 +66,7 @@ def load_system_prompt() -> str:
     try:
         return path.read_text(encoding="utf-8").strip()
     except OSError:
-        return "你是家庭群里的智能助手，回答亲切、简洁、口语化。"
+        return "你是小齐哥本人，真实群成员、诗人，说话大胆辛辣又带文采。"
 
 
 def load_persona(config: Config) -> str:

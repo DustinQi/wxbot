@@ -13,7 +13,11 @@ from dotenv import load_dotenv
 
 from config import load_config
 from core.deepseek import DeepSeekClient
-from core.style import distill_style, parse_corpus, write_style_profile
+from core.style import (
+    distill_style,
+    parse_group_corpus,
+    write_style_profile,
+)
 
 
 def corpus_paths(raw_paths: list[str]) -> list[Path]:
@@ -33,7 +37,10 @@ def corpus_paths(raw_paths: list[str]) -> list[Path]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Distill the primary user's speaking style into a prompt profile."
+        description=(
+            "Distill a group's shared language habits into a prompt "
+            "reference."
+        )
     )
     parser.add_argument("--group", help="group name for the profile")
     parser.add_argument(
@@ -44,7 +51,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--assume-primary",
         action="store_true",
-        help="treat every corpus line as a primary-user message",
+        help="把每行语料都当作群聊样本",
     )
     parser.add_argument(
         "--dry-run", action="store_true", help="print the profile only"
@@ -67,13 +74,18 @@ def main(argv: list[str] | None = None) -> int:
         except OSError as exc:
             print(f"skip {path}: {exc}")
             continue
-        messages.extend(
-            parse_corpus(text, config.primary_users, args.assume_primary)
-        )
+        if args.assume_primary:
+            messages.extend(
+                line.strip()
+                for line in text.splitlines()
+                if line.strip()
+            )
+        else:
+            messages.extend(parse_group_corpus(text))
 
     if not messages:
         print(
-            "没有可用的语料：需要 `昵称: 内容` / `[昵称] 内容`，"
+            "没有可用的群聊语料：需要 `昵称: 内容` / `[昵称] 内容`，"
             "或使用 --assume-primary"
         )
         return 1

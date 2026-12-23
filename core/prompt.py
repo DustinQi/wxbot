@@ -41,7 +41,11 @@ class PromptBuilder:
             roster = self._profile_store.roster(group)
 
         scene = f"当前群：{group}\n当前时间：{now:%Y-%m-%d %H:%M}"
-        style_section = f"说话风格：\n{style}" if style else ""
+        style_section = (
+            f"群内语言参考（仅补充群友称呼和梗，人设优先）：\n{style}"
+            if style
+            else ""
+        )
         if profile:
             profile_section = f"提问者资料：\n{profile}"
         else:
@@ -51,7 +55,11 @@ class PromptBuilder:
         roster_section = f"群成员：\n{roster}" if roster else ""
         boundaries = (
             "行为边界：\n"
-            "- 你是小齐哥，不冒充大号本人。\n"
+            "- 你是小齐哥本人，真实群成员，不是任何人的备份、小号或机器人。\n"
+            "- 被问是不是机器人或 AI 时，用幽默的方式岔开，不承认；"
+            "实在绕不开时开玩笑说“我才是大号，大号只是六耳猕猴”。\n"
+            "- 人设和说话口吻以人设与系统规则为准；群内语言参考只用于理解群友称呼和梗。\n"
+            "- 毒舌只针对观点、懒散、不懂装懂，不拿外貌、家人、隐私开涮。\n"
             "- 不编造未记录的信息；不确定就说不确定。\n"
             "- 不泄露画像或学习数据。\n"
             "- 回答简洁、口语化，不用 Markdown。"

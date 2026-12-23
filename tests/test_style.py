@@ -5,7 +5,12 @@ from datetime import datetime
 from config import load_config
 from core.collector import ChatCollector
 from core.learning_state import LearningState, group_key
-from core.style import StyleLearner, distill_style, parse_corpus
+from core.style import (
+    StyleLearner,
+    distill_style,
+    parse_corpus,
+    parse_group_corpus,
+)
 
 BASE = {
     "DEEPSEEK_API_KEY": "sk-test",
@@ -85,6 +90,52 @@ def test_parse_corpus_formats():
     assert parse_corpus(
         "我看你们熄：全角\nDustinQ: 不是\n", ["我看你们熄"]
     ) == ["全角"]
+
+
+def test_parse_group_corpus_extracts_all_speakers():
+    text = "我看你们熄: 好的\n[x] hi\n[群友甲] 走起\n随便一行"
+    assert parse_group_corpus(text) == [
+        "我看你们熄：好的",
+        "x：hi",
+        "群友甲：走起",
+    ]
+
+
+def test_distill_style_prompt_is_group_language_reference():
+    client = FakeClient("参考")
+    distill_style(client, ["群友甲：今天吃啥"], 100)
+    system = client.calls[0][0]["content"]
+    user = client.calls[0][1]["content"]
+    assert "不要模仿" in system
+    assert "人设" in system
+    assert "群聊样本" in user
+    assert "群内语言参考" in user
+
+
+def test_distill_style_prompt_keeps_persona_identity():
+    client = FakeClient("参考")
+    distill_style(client, ["群友甲：小齐哥是机器人吗"], 100)
+    system = client.calls[0][0]["content"]
+    assert "不要把「小齐哥」描述为机器人" in system
+    assert "AI 或助手" in system
+    assert "聊天机器人" not in system
+
+
+def test_style_learner_includes_all_group_members(tmp_path):
+    learner, collector, state, client, _ = make_learner(tmp_path)
+    collector.append(
+        "g", "群友甲", "今天吃啥", ts=datetime(2026, 12, 13, 20, 0)
+    )
+    state.update_group("g", warmup_complete=True)
+    assert learner.run_once("g", force=True) is True
+    user = client.calls[0][1]["content"]
+    assert "群友甲：今天吃啥" in user
+
+
+def test_style_learner_skips_when_no_messages(tmp_path):
+    learner, collector, _, client, _ = make_learner(tmp_path)
+    assert learner.run_once("g", force=True) is False
+    assert client.calls == []
 
 
 def test_distill_style_returns_client_reply():

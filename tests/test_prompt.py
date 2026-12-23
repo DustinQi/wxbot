@@ -45,7 +45,27 @@ def test_prompt_contains_persona_group_profile_and_rules(tmp_path):
     assert "住在杭州" in prompt
     assert "2026-12-13" in prompt
     assert "风格：短句" in prompt
-    assert "不冒充大号" in prompt
+    assert "不是任何人的备份" in prompt
+    assert "六耳猕猴" in prompt
+    assert "毒舌" in prompt
+    assert "群内语言参考" in prompt
+    assert "人设优先" in prompt
+
+
+def test_prompt_has_persona_priority_and_identity_boundary(tmp_path):
+    store = make_store(tmp_path)
+    builder = PromptBuilder(
+        "你是小齐哥",
+        "规则",
+        lambda group: "",
+        store,
+    )
+    prompt = builder.build("家庭群", "张三")
+    assert "真实群成员" in prompt
+    assert "幽默的方式岔开" in prompt
+    assert "六耳猕猴" in prompt
+    assert "外貌、家人、隐私" in prompt
+    assert "不冒充大号" not in prompt
 
 
 def test_prompt_omits_unknown_profile(tmp_path):

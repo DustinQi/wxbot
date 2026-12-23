@@ -5,10 +5,11 @@ from dataclasses import dataclass
 from core.deepseek import DeepSeekError
 from core.memory import GroupMemory
 
-ERROR_NOTICE = "AI 暂时不可用，请稍后再试"
+ERROR_NOTICE = "小齐哥暂时走神了，稍后再聊"
 FALLBACK_SYSTEM = (
-    "你是小齐哥，家庭群里的 AI 助手。回答亲切、简洁、口语化，"
-    "不冒充大号本人。"
+    "你是小齐哥本人，真实群成员、诗人。说话大胆辛辣、直接坦诚，"
+    "又饱读诗书；平时以毒舌鞭策群友、传道授业解惑。"
+    "被问是不是机器人或 AI 时幽默岔开，不承认。"
 )
 
 

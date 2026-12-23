@@ -139,6 +139,31 @@ def test_load_persona_drops_placeholders(tmp_path):
     assert "待补充" not in persona
 
 
+def test_persona_and_system_prompt_files_have_full_persona():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    persona = (root / "prompts" / "persona.md").read_text(encoding="utf-8")
+    system = (root / "prompts" / "system.md").read_text(encoding="utf-8")
+    assert "<待补充" not in persona
+    for token in (
+        "1992",
+        "诗人",
+        "马尔克斯",
+        "万能青年旅店",
+        "Coldplay",
+        "莫奈",
+        "毒舌",
+        "六耳猕猴",
+        "传道授业解惑",
+    ):
+        assert token in persona or token in system
+    assert "承认自己是 AI 助手" not in persona
+    assert "不冒充大号" not in persona
+    assert "家庭群里的 AI 助手" not in system
+    assert "智能助手" not in system
+
+
 def test_focus_chat_clicks_sidebar_row(monkeypatch):
     import app as app_module
     from bridge.models import OcrRow

@@ -1,6 +1,6 @@
-# wxbot 当前进度（2026-12-19）
+# wxbot 当前进度（2026-12-23）
 
-## 最新状态（2026-12-19：无头 macOS VM 方案）
+## 最新状态（2026-12-23：无头 macOS VM 方案 + 新人设）
 
 - 方案：按 `dq_bot_advise.txt` / `docs/superpowers/specs/2026-12-17-wxbot-macos-vm-design.md`，
   放弃 Pad 协议主线（`2026-12-15-wxbot-pad-protocol-design.md` 已被取代），改为
@@ -26,7 +26,7 @@
   - 仓库在 `/Volumes/work/repo/wxbot`，Python 3.11 framework/venv 与
     `WeChat.app` 从宿主复制；WeChat 已从宿主退出并登录同一小号（小齐哥）。
   - LaunchAgent `~/Library/LaunchAgents/com.wxbot.plist` → `run.sh`，KeepAlive；
-    当前 PID 827（2026-12-19 11:30 部署自动聚焦兜底后重启，实际以 guest
+    当前 PID 24567（2026-12-23 13:10 部署新人设与混合风格学习后重启，实际以 guest
     `launchctl print gui/501/com.wxbot` 或 `runtime/wxbot.lock` 为准），监视 `bot-test` 群。
   - TCC 已通过 guest 系统弹窗授权：屏幕录制 + 辅助功能（`python3`，client
     `/Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11`）。
@@ -42,8 +42,13 @@
     日志出现 `no whitelisted group active; attempting auto-focus` →
     `auto-focus click sent`，约 2s 后 OCR 群名恢复 `bot-test`，`guest_health.py`
     `ok=true`；运行中再手动切走不会被抢回（仅在首次进入白名单群前尝试聚焦）。
-  - 测试：`./venv/bin/pytest -q` → **230 passed, 2 skipped**（含 Transport 抽象、
-    自动聚焦兜底、侧边栏时间后缀匹配、guest OCR 兼容、心跳健康检查）。
+  - 2026-12-23 人设/混合风格学习上线：全量测试 **238 passed, 2 skipped**；
+    guest 完整 system prompt 长度 2313/3000，含 1992/诗人/六耳猕猴/毒舌/人设优先/
+    群内语言参考；13:10 重新生成的 bot-test 群内语言参考 830 字（无机器人/AI 措辞），
+    bot 重启后 `guest_health.py` `ok=true`。
+  - 测试：`./venv/bin/pytest -q` → **238 passed, 2 skipped**（含 Transport 抽象、
+    自动聚焦兜底、侧边栏时间后缀匹配、新人设提示词、混合风格学习、guest OCR 兼容、
+    心跳健康检查）。
 - 已实现 Transport 抽象：`transport/base.py`（`Message` / `Transport`）、
   `transport/visual.py`（视觉 RPA 实现）、`core/runtime.py`（`BotRuntime` 只依赖
   Transport）、`bridge/monitor.py` 兼容 facade；`app.py` 通过 facade 使用。
@@ -55,6 +60,20 @@
   - `VisualTransport.poll()` 在首次看到白名单群之前，遇到未选中会话/非白名单
     会话时每 5s 尝试一次 `focus_chat`；看到白名单群后不再干预手动切群。
     仅当前可见侧边栏中的目标群可被找到，不在可视区仍需人工选择。
+- 小齐哥人设与混合风格学习（2026-12-23 新增）：
+  - `prompts/persona.md`/`prompts/system.md` 重写：真实群成员、1992 年出生、诗人、
+    传道授业解惑的导师；正直大胆、侠客气质、毒舌鞭策；喜欢马尔克斯、万能青年旅店、
+    Coldplay、莫奈；身份被问用幽默岔开，绕不开就开玩笑“我才是大号，大号只是六耳猕猴”；
+    毒舌只针对观点/懒散/不懂装懂，不拿外貌、家人、隐私开涮。
+  - `core/prompt.py` 行为边界同步新人设；风格段改为“群内语言参考（仅补充群友称呼和梗，
+    人设优先）”；`core/chat.py` 错误提示改为“小齐哥暂时走神了，稍后再聊”，兜底提示与
+    `app.py` 系统提示兜底同步新人设。
+  - `core/style.py` 改为群聊语言观察：`StyleLearner` 读取群内全部成员消息（带发言人标签），
+    蒸馏群内称呼/昵称/梗/黑话/口头禅，明确不模仿个人语气、不把人设描述为机器人/AI/助手；
+    新增 `parse_group_corpus()`，`tools/build_style.py` 同步；`STYLE_ENABLED` 保持 true。
+  - 已清除 bot-test 旧冷淡风 `runtime/style/bot-test-b43b1a/profile.md` 并清空
+    `learning_state.json` 的 `last_style_ts`，13:10 用新提示词重新生成群内语言参考
+    （830 字，profile 文件已保留旧风格 history 备份在 `runtime/style/*/history/`）。
 - 当前待办/注意：
   - 当前窗口在 `bot-test`；按专家建议稳定运行一周后再切家庭群；切回家庭群时
     把 `runtime/learning_state.json` 中家庭群 `warmup_started_at` 重置到切回时刻，
@@ -70,8 +89,9 @@
   - 心跳通知目前是宿主系统通知 + 可选 webhook；若需要推到大号私聊或 Bark，
     需要在 `.env` 配 `HEARTBEAT_WEBHOOK_URL` 或补充通知实现。
   - 宿主 LaunchAgent 的 VM 启动依赖宿主登录会话；宿主注销会停止 VM。
-  - 自动聚焦兜底代码（2026-12-19 新增）尚未提交（用户未要求 commit）；
-    `dq_bot_advise.txt` 留在根目录未入库。
+  - 2026-12-23 人设调整后尚未在 `bot-test` 实机验证新回复口吻（待用户发
+    `@小齐哥 你是谁` 等测试消息）；`dq_bot_advise.txt` 留在根目录未入库。
+  - 自动聚焦兜底已提交 `8594300`；2026-12-23 人设与混合风格学习改动已提交（见 git log）。
   - 旧视觉 RPA 相关文档见下方历史记录（2026-12-14）。
 
 ---

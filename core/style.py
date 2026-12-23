@@ -9,12 +9,13 @@ from pathlib import Path
 from bridge.layout import normalize_sender
 from core.learning_state import group_key
 
-STYLE_SYSTEM = """你是说话风格分析助手。根据提供的大号发言，总结其说话风格，供家庭群 AI 助手模仿。
+STYLE_SYSTEM = """你是群聊语言观察助手。根据提供的群聊样本，提炼这个群共享的语言习惯，供「小齐哥」理解群友用词时参考。
 要求：
-- 输出不超过 1500 字的风格指南，包含：语气、句长、标点/表情习惯、口头禅、称呼习惯、幽默方式、安慰方式。
-- 给出 6 组简短的「家人问 → 大号会怎么答」示例。
-- 不要包含隐私事实、姓名、联系方式。
-- 只输出风格指南正文。
+- 只提炼群内称呼方式、昵称/绰号、高频梗和黑话、口头禅、互动方式，以及少量群友表达示例。
+- 不要模仿或总结任何个人的说话语气、句式或标点习惯；这些参考不会改变「小齐哥」本人的人设与文风。
+- 不要把「小齐哥」描述为机器人、AI 或助手；样本里关于身份、机器人、AI 的讨论直接忽略。
+- 不要包含隐私事实、真实姓名、住址、联系方式等。
+- 输出不超过 1200 字，只输出参考正文。
 """
 
 _LINE_RE = re.compile(
@@ -50,6 +51,21 @@ def parse_corpus(
     return messages
 
 
+def parse_group_corpus(text: str) -> list[str]:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    messages: list[str] = []
+    for line in lines:
+        match = _LINE_RE.match(line)
+        if match is None:
+            continue
+        name = (match.group("bracket") or match.group("name") or "").strip()
+        content = match.group("text").strip()
+        if not content:
+            continue
+        messages.append(f"{name}：{content}" if name else content)
+    return messages
+
+
 def distill_style(
     client, messages: Sequence[str], max_chars: int
 ) -> str:
@@ -64,7 +80,7 @@ def distill_style(
         {"role": "system", "content": STYLE_SYSTEM},
         {
             "role": "user",
-            "content": f"大号发言样本：\n{text}\n\n请输出风格指南。",
+            "content": f"群聊样本：\n{text}\n\n请输出群内语言参考。",
         },
     ]
     return str(client.reply(payload)).strip()
@@ -119,15 +135,6 @@ class StyleLearner:
         self._refresh_days = config.style_refresh_days
         self._min_messages = config.style_min_new_messages
         self._max_chars = config.style_corpus_max_chars
-        self._primary_users = config.primary_users
-        self._primary = {
-            normalize_sender(user)
-            for user in config.primary_users
-            if normalize_sender(user)
-        }
-
-    def _is_primary(self, sender: str) -> bool:
-        return normalize_sender(sender) in self._primary
 
     def _read_corpus(self, group: str, last_ts: str | None) -> list[str]:
         messages: list[str] = []
@@ -140,18 +147,17 @@ class StyleLearner:
                     text = path.read_text(encoding="utf-8")
                 except OSError:
                     continue
-                messages.extend(
-                    parse_corpus(text, self._primary_users)
-                )
+                messages.extend(parse_group_corpus(text))
 
         observed = self._collector.read_since(
             group, None, limit=5000, max_chars=self._max_chars
         )
         for record in observed:
-            if self._is_primary(str(record.get("sender", ""))):
-                text = str(record.get("text", "")).strip()
-                if text:
-                    messages.append(text)
+            sender = str(record.get("sender", "")).strip()
+            text = str(record.get("text", "")).strip()
+            if not text:
+                continue
+            messages.append(f"{sender}：{text}" if sender else text)
         return messages
 
     def run_once(self, group: str, force: bool = False) -> bool:
@@ -176,12 +182,12 @@ class StyleLearner:
             new_records = self._collector.read_since(
                 group, last_ts, limit=5000, max_chars=self._max_chars
             )
-            new_primary = [
+            new_messages = [
                 record
                 for record in new_records
-                if self._is_primary(str(record.get("sender", "")))
+                if str(record.get("text", "")).strip()
             ]
-            if last_ts and len(new_primary) < self._min_messages:
+            if last_ts and len(new_messages) < self._min_messages:
                 return False
 
         messages = self._read_corpus(group, last_ts)
