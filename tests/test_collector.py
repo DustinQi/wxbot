@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import date, datetime
 
 from core.collector import ChatCollector
 from core.learning_state import LearningState
@@ -134,3 +134,145 @@ def test_read_since_filters_and_limits(tmp_path):
     assert [r["text"] for r in collector.read_since(
         "bot-test", None, limit=10, max_chars=2
     )] == ["three"]
+
+
+def test_read_range_filters_half_open_and_applies_limits(tmp_path):
+    collector = make_collector(tmp_path)
+    collector.append(
+        "bot-test", "DustinQ", "before", ts=datetime(2026, 12, 12, 23, 0)
+    )
+    collector.append(
+        "bot-test", "DustinQ", "one", ts=datetime(2026, 12, 13, 12, 0)
+    )
+    collector.append(
+        "bot-test", "DustinQ", "two", ts=datetime(2026, 12, 14, 12, 0)
+    )
+    collector.append(
+        "bot-test", "DustinQ", "three", ts=datetime(2026, 12, 15, 12, 0)
+    )
+    start, end = datetime(2026, 12, 13, 12, 0), datetime(2026, 12, 15, 12, 0)
+    assert [
+        r["text"] for r in collector.read_range("bot-test", start, end)
+    ] == ["one", "two"]
+    assert [
+        r["text"]
+        for r in collector.read_range("bot-test", start, end, limit=1)
+    ] == ["two"]
+    assert [
+        r["text"]
+        for r in collector.read_range(
+            "bot-test", start, end, limit=10, max_chars=3
+        )
+    ] == ["two"]
+
+
+def test_read_range_skips_bad_timestamps(tmp_path):
+    collector = make_collector(tmp_path)
+    collector.append(
+        "bot-test", "DustinQ", "good", ts=datetime(2026, 12, 13, 12, 0)
+    )
+    log = next((tmp_path / "chat").rglob("*.jsonl"))
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write(
+            '{"ts": "not-a-date", "sender": "x", "text": "bad"}\n'
+        )
+        handle.write('{"sender": "x", "text": "missing"}\n')
+    records = collector.read_range(
+        "bot-test",
+        datetime(2026, 12, 13, 0, 0),
+        datetime(2026, 12, 14, 0, 0),
+    )
+    assert [r["text"] for r in records] == ["good"]
+
+
+def test_cleanup_keeps_seven_days_and_protects_pending_window(tmp_path):
+    clock = lambda: datetime(2026, 12, 29, 12, 0)  # noqa: E731
+    collector = make_collector(tmp_path, retention_days=7, clock=clock)
+    for day in range(20, 30):
+        collector.append(
+            "bot-test",
+            "DustinQ",
+            f"day-{day}",
+            ts=datetime(2026, 12, day, 12, 0),
+        )
+    removed = collector.cleanup(
+        protect_from={"bot-test": date(2026, 12, 21)}
+    )
+    files = sorted((tmp_path / "chat").rglob("*.jsonl"))
+    assert removed == 1
+    assert [f.stem for f in files] == [
+        f"2026-12-{d}" for d in range(21, 30)
+    ]
+    assert collector.cleanup() == 2
+    files = sorted((tmp_path / "chat").rglob("*.jsonl"))
+    assert [f.stem for f in files] == [
+        f"2026-12-{d}" for d in range(23, 30)
+    ]
+
+
+def test_read_range_handles_aware_timestamps_and_non_object_lines(tmp_path):
+    collector = make_collector(tmp_path)
+    collector.append(
+        "bot-test", "DustinQ", "plain", ts=datetime(2026, 12, 13, 12, 0)
+    )
+    log = next((tmp_path / "chat").rglob("*.jsonl"))
+    with log.open("a", encoding="utf-8") as handle:
+        handle.write(
+            '{"ts": "2026-12-13T04:00:00Z", "sender": "x", "text": "utc"}\n'
+        )
+        handle.write(
+            '{"ts": "2026-12-13T20:00:00+08:00", "sender": "x", '
+            '"text": "plus8"}\n'
+        )
+        handle.write("null\n")
+        handle.write("[]\n")
+    records = collector.read_range(
+        "bot-test",
+        datetime(2026, 12, 12, 0, 0),
+        datetime(2026, 12, 15, 0, 0),
+    )
+    texts = [r["text"] for r in records]
+    assert "plain" in texts
+    assert "utc" in texts
+    assert "plus8" in texts
+    # read_since 也不再因非对象行抛异常
+    assert len(collector.read_since("bot-test", None, limit=10)) == 3
+
+
+def test_cleanup_cap_never_deletes_protected_files(tmp_path):
+    clock = lambda: datetime(2026, 12, 29, 12, 0)  # noqa: E731
+    state = LearningState(str(tmp_path / "state.json"))
+    logger = RecordingLogger()
+    collector = ChatCollector(
+        True,
+        str(tmp_path / "chat"),
+        (),
+        1,
+        180,
+        state,
+        logger,
+        clock=clock,
+    )
+    for day, text in ((20, "old"), (28, "in-window"), (29, "today")):
+        collector.append(
+            "bot-test",
+            "DustinQ",
+            text,
+            ts=datetime(2026, 12, day, 12, 0),
+        )
+    removed = collector.cleanup(
+        protect_from={"bot-test": date(2026, 12, 28)}
+    )
+    files = sorted((tmp_path / "chat").rglob("*.jsonl"))
+    assert removed == 1
+    assert [f.stem for f in files] == ["2026-12-28", "2026-12-29"]
+    # 全部受保护且超限（2 条 > max 1）：不删、不循环、记 warning
+    assert any(
+        level == "warning" and "max_messages" in str(args[0])
+        for level, args in logger.calls
+    )
+    assert (
+        collector.cleanup(protect_from={"bot-test": date(2026, 12, 28)})
+        == 0
+    )
+    assert len(list((tmp_path / "chat").rglob("*.jsonl"))) == 2

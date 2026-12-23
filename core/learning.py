@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import json
 import threading
-from collections.abc import Callable
-from datetime import datetime
+from collections.abc import Callable, Sequence
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from core.collector import ChatCollector
@@ -12,13 +12,48 @@ from core.profiles import ProfileStore
 
 EXTRACTION_SYSTEM = """你是家庭群资料整理助手。根据聊天记录和现有画像，只提取成员明确说过的信息。
 规则：
-- 只记录身份、关系、称呼、爱好、近况、习惯。
+- 只记录身份、关系、称呼、爱好、近况（近期在做的事、计划、遇到的问题）、习惯。
 - 不猜测；没有明确说过的不要写。
 - 不记录敏感信息：健康、财务、政治、宗教、性取向等，除非成员自己明确说出且对家庭对话必要。
 - 每条事实不超过 30 字；重复的事实不要输出。
 - 只输出 JSON，不要解释，格式：
 {"members": {"昵称": {"summary": "一句话", "facts": [{"text": "事实", "evidence": "原话", "confidence": 0.9}]}}}
 """
+
+
+def latest_weekly_window(
+    now: datetime, weekday: int = 0, hour: int = 0
+) -> tuple[datetime, datetime]:
+    candidate = now.replace(
+        hour=hour, minute=0, second=0, microsecond=0
+    )
+    candidate -= timedelta(days=(candidate.weekday() - weekday) % 7)
+    if candidate > now:
+        candidate -= timedelta(days=7)
+    return candidate - timedelta(days=7), candidate
+
+
+def chunk_records(
+    records: Sequence[dict[str, Any]],
+    max_messages: int,
+    max_chars: int,
+) -> list[list[dict[str, Any]]]:
+    chunks: list[list[dict[str, Any]]] = []
+    current: list[dict[str, Any]] = []
+    size = 0
+    for record in records:
+        text_len = len(str(record.get("text", "")))
+        if current and (
+            len(current) >= max_messages or size + text_len > max_chars
+        ):
+            chunks.append(current)
+            current = []
+            size = 0
+        current.append(record)
+        size += text_len
+    if current:
+        chunks.append(current)
+    return chunks
 
 
 class ProfileLearner:
@@ -39,10 +74,8 @@ class ProfileLearner:
         self._logger = logger
         self._clock = clock
         self._enabled = config.learning_enabled
-        self._refresh_hours = config.profile_refresh_hours
         self._batch_messages = config.profile_batch_messages
         self._batch_chars = config.profile_batch_chars
-        self._runs_per_day = config.profile_runs_per_day
         self._warmup_days = config.learning_warmup_days
 
     def _existing_context(self, group: str) -> str:
@@ -118,76 +151,91 @@ class ProfileLearner:
                     ]
         return None
 
-    def run_once(self, group: str) -> bool:
+    def window_done(
+        self, group: str, window_start: datetime
+    ) -> bool:
+        if not self._enabled:
+            return True
+        entry = self._state.get_group(group)
+        return (
+            entry.get("last_profile_window_start")
+            == window_start.isoformat()
+        )
+
+    def _maybe_complete_warmup(self, group: str) -> None:
+        entry = self._state.get_group(group)
+        if entry.get("warmup_complete"):
+            return
+        warmup_started = entry.get("warmup_started_at")
+        if not warmup_started:
+            return
+        try:
+            started = datetime.fromisoformat(warmup_started)
+        except ValueError:
+            return
+        if started.tzinfo is not None:
+            started = started.astimezone().replace(tzinfo=None)
+        if (self._clock() - started).days >= self._warmup_days:
+            self._state.update_group(group, warmup_complete=True)
+            self._logger.info(
+                "learning warmup complete group=%s", group
+            )
+
+    def run_once(
+        self,
+        group: str,
+        window_start: datetime,
+        window_end: datetime,
+    ) -> bool:
         if not self._enabled:
             return False
-
-        entry = self._state.get_group(group)
-        last_ts = entry.get("last_profile_ts")
-        records = self._collector.read_since(
-            group,
-            last_ts,
-            self._batch_messages,
-            self._batch_chars,
-        )
-        if not records:
+        self._maybe_complete_warmup(group)
+        if self.window_done(group, window_start):
             return False
 
-        if last_ts and len(records) < self._batch_messages:
-            try:
-                elapsed_hours = (
-                    self._clock() - datetime.fromisoformat(last_ts)
-                ).total_seconds() / 3600
-            except ValueError:
-                elapsed_hours = self._refresh_hours
-            if elapsed_hours < self._refresh_hours:
-                return False
-
-        today = self._clock().date().isoformat()
-        runs = (
-            int(entry.get("profile_runs_count", 0))
-            if entry.get("profile_runs_date") == today
-            else 0
+        records = self._collector.read_range(
+            group, window_start, window_end
         )
-        if runs >= self._runs_per_day:
+        if not records:
+            self._state.update_group(
+                group,
+                last_profile_window_start=window_start.isoformat(),
+            )
             self._logger.info(
-                "profile daily batch limit reached group=%s", group
+                "profile learning skipped: no records group=%s", group
             )
             return False
 
-        extracted = self._extract(group, records)
-        if extracted is None:
-            return False
-
-        try:
-            self._store.merge(group, extracted)
-        except Exception:  # noqa: BLE001 - learning must not crash the bot
-            self._logger.exception("profile merge failed group=%s", group)
-            return False
-
-        updates: dict[str, Any] = {
-            "last_profile_ts": records[-1]["ts"],
-            "profile_runs_date": today,
-            "profile_runs_count": runs + 1,
-        }
-        warmup_started = entry.get("warmup_started_at")
-        if warmup_started and not entry.get("warmup_complete"):
+        chunks = chunk_records(
+            records, self._batch_messages, self._batch_chars
+        )
+        member_names: set[str] = set()
+        for chunk in chunks:
+            extracted = self._extract(group, chunk)
+            if extracted is None:
+                return False
             try:
-                started = datetime.fromisoformat(warmup_started)
-                if (self._clock() - started).days >= self._warmup_days:
-                    updates["warmup_complete"] = True
-                    self._logger.info(
-                        "learning warmup complete group=%s", group
-                    )
-            except ValueError:
-                pass
-        self._state.update_group(group, **updates)
+                self._store.merge(group, extracted)
+            except Exception:  # noqa: BLE001 - learning must not crash the bot
+                self._logger.exception(
+                    "profile merge failed group=%s", group
+                )
+                return False
+            members = extracted.get("members", {})
+            if isinstance(members, dict):
+                member_names.update(str(name) for name in members)
+
+        self._state.update_group(
+            group,
+            last_profile_window_start=window_start.isoformat(),
+        )
 
         self._logger.info(
-            "profiles updated: group=%s records=%d members=%d",
+            "profiles updated: group=%s records=%d chunks=%d members=%d",
             group,
             len(records),
-            len(extracted.get("members", {})),
+            len(chunks),
+            len(member_names),
         )
         return True
 
@@ -201,6 +249,10 @@ class LearningScheduler:
         interval_s: float,
         logger,
         stop_event: threading.Event | None = None,
+        collector: ChatCollector | None = None,
+        clock: Callable[[], datetime] = datetime.now,
+        weekly_day: int = 0,
+        weekly_hour: int = 0,
     ) -> None:
         self._profile_learner = profile_learner
         self._style_learner = style_learner
@@ -208,20 +260,55 @@ class LearningScheduler:
         self._interval = max(1.0, float(interval_s))
         self._logger = logger
         self._stop_event = stop_event or threading.Event()
+        self._collector = collector
+        self._clock = clock
+        self._weekly_day = weekly_day
+        self._weekly_hour = weekly_hour
         self._thread: threading.Thread | None = None
 
     def run_once(self) -> None:
         group = self._group_provider()
         if not group:
             return
+        window_start, window_end = latest_weekly_window(
+            self._clock(), self._weekly_day, self._weekly_hour
+        )
         for name, learner in (
             ("profile", self._profile_learner),
             ("style", self._style_learner),
         ):
             try:
-                learner.run_once(group)
+                learner.run_once(group, window_start, window_end)
             except Exception:  # noqa: BLE001 - learning must not crash the bot
                 self._logger.exception("learning %s failed", name)
+
+        if self._collector is None:
+            return
+        fresh_start, _ = latest_weekly_window(
+            self._clock(), self._weekly_day, self._weekly_hour
+        )
+        pending = not all(
+            learner.window_done(group, window_start)
+            for learner in (
+                self._profile_learner,
+                self._style_learner,
+            )
+        )
+        protect: dict[str, date] = {}
+        if pending:
+            protect[group] = window_start.date()
+        if fresh_start != window_start:
+            fresh_date = fresh_start.date()
+            if group not in protect or fresh_date < protect[group]:
+                protect[group] = fresh_date
+        try:
+            removed = self._collector.cleanup(protect)
+            if removed:
+                self._logger.info(
+                    "chat log cleanup removed %d files", removed
+                )
+        except Exception:  # noqa: BLE001 - cleanup must not crash the bot
+            self._logger.exception("chat log cleanup failed")
 
     def _loop(self) -> None:
         while not self._stop_event.wait(self._interval):

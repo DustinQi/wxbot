@@ -244,3 +244,28 @@ def test_tool_failure_is_reported_back_to_model():
     assert client.reply(MESSAGES) == "天气查询暂时失败。"
     tool_message = factory.client.chat.completions.calls[1]["messages"][-1]
     assert "工具执行失败" in tool_message["content"]
+
+
+def test_multimodal_content_list_is_passed_through():
+    factory = FakeFactory([FakeResponse("好的")])
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-chat",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+    )
+    messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "text", "text": "看图"},
+                {
+                    "type": "image_url",
+                    "image_url": {"url": "data:image/jpeg;base64,AAA"},
+                },
+            ],
+        }
+    ]
+    assert client.reply(messages) == "好的"
+    assert factory.client.chat.completions.calls[0]["messages"] == messages

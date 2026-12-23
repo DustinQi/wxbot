@@ -9,13 +9,19 @@ from pathlib import Path
 from bridge.layout import normalize_sender
 from core.learning_state import group_key
 
-STYLE_SYSTEM = """你是群聊语言观察助手。根据提供的群聊样本，提炼这个群共享的语言习惯，供「小齐哥」理解群友用词时参考。
+STYLE_SYSTEM = """你是群聊资料整理助手。根据提供的近 7 天群聊样本，提炼两部分参考，供「小齐哥」理解群友和群内近况。
 要求：
-- 只提炼群内称呼方式、昵称/绰号、高频梗和黑话、口头禅、互动方式，以及少量群友表达示例。
-- 不要模仿或总结任何个人的说话语气、句式或标点习惯；这些参考不会改变「小齐哥」本人的人设与文风。
+- 第一部分「群内语言参考」：只提炼群内称呼方式、昵称/绰号、高频梗和黑话、口头禅、互动方式，以及少量群友表达示例。不要模仿或总结任何个人的说话语气、句式或标点习惯；这些参考不会改变「小齐哥」本人的人设与文风。
+- 第二部分「群聊近况」：提炼这 7 天里群友提到的重要背景信息，例如谁最近在忙什么、在聊什么事（如装修）、遇到了什么问题或困难、有什么计划或变化。每条用群内称呼开头，一句话说清，例如「张三：最近在聊装修，……」。
+- 只写聊天记录里明确说过的内容，不猜测、不编造；没有值得记录的近况就不写。
+- 不写健康、财务、政治、宗教、性取向、真实姓名、住址、联系方式等隐私或敏感内容，不写不适合群聊的内容。
 - 不要把「小齐哥」描述为机器人、AI 或助手；样本里关于身份、机器人、AI 的讨论直接忽略。
-- 不要包含隐私事实、真实姓名、住址、联系方式等。
-- 输出不超过 1200 字，只输出参考正文。
+- 输出格式：
+## 群内语言参考
+（语言习惯）
+## 群聊近况
+（成员近况列表，每条一行；没有则写「无」）
+- 全文不超过 1200 字，只输出参考正文。
 """
 
 _LINE_RE = re.compile(
@@ -80,7 +86,10 @@ def distill_style(
         {"role": "system", "content": STYLE_SYSTEM},
         {
             "role": "user",
-            "content": f"群聊样本：\n{text}\n\n请输出群内语言参考。",
+            "content": (
+                f"群聊样本（近 7 天）：\n{text}\n\n"
+                "请按格式输出群聊参考（群内语言参考 + 群聊近况）。"
+            ),
         },
     ]
     return str(client.reply(payload)).strip()
@@ -132,11 +141,14 @@ class StyleLearner:
         self._enabled = config.style_enabled
         self._corpus_dir = Path(config.style_corpus_dir)
         self._style_dir = config.style_dir
-        self._refresh_days = config.style_refresh_days
-        self._min_messages = config.style_min_new_messages
         self._max_chars = config.style_corpus_max_chars
 
-    def _read_corpus(self, group: str, last_ts: str | None) -> list[str]:
+    def _read_corpus(
+        self,
+        group: str,
+        window_start: datetime,
+        window_end: datetime,
+    ) -> list[str]:
         messages: list[str] = []
 
         if self._corpus_dir.is_dir():
@@ -149,8 +161,12 @@ class StyleLearner:
                     continue
                 messages.extend(parse_group_corpus(text))
 
-        observed = self._collector.read_since(
-            group, None, limit=5000, max_chars=self._max_chars
+        observed = self._collector.read_range(
+            group,
+            window_start,
+            window_end,
+            limit=5000,
+            max_chars=self._max_chars,
         )
         for record in observed:
             sender = str(record.get("sender", "")).strip()
@@ -160,44 +176,51 @@ class StyleLearner:
             messages.append(f"{sender}：{text}" if sender else text)
         return messages
 
-    def run_once(self, group: str, force: bool = False) -> bool:
+    def window_done(
+        self, group: str, window_start: datetime
+    ) -> bool:
+        if not self._enabled:
+            return True
+        entry = self._state.get_group(group)
+        return (
+            entry.get("last_style_window_start")
+            == window_start.isoformat()
+        )
+
+    def run_once(
+        self,
+        group: str,
+        window_start: datetime,
+        window_end: datetime,
+        force: bool = False,
+    ) -> bool:
         if not self._enabled:
             return False
 
         entry = self._state.get_group(group)
-        last_ts = entry.get("last_style_ts")
-
         if not force:
+            if self.window_done(group, window_start):
+                return False
             if not entry.get("warmup_complete"):
                 return False
-            if last_ts:
-                try:
-                    elapsed_days = (
-                        self._clock() - datetime.fromisoformat(last_ts)
-                    ).total_seconds() / 86400
-                except ValueError:
-                    elapsed_days = self._refresh_days
-                if elapsed_days < self._refresh_days:
-                    return False
-            new_records = self._collector.read_since(
-                group, last_ts, limit=5000, max_chars=self._max_chars
-            )
-            new_messages = [
-                record
-                for record in new_records
-                if str(record.get("text", "")).strip()
-            ]
-            if last_ts and len(new_messages) < self._min_messages:
-                return False
 
-        messages = self._read_corpus(group, last_ts)
+        messages = self._read_corpus(
+            group, window_start, window_end
+        )
         if not messages:
+            self._state.update_group(
+                group,
+                last_style_window_start=window_start.isoformat(),
+            )
+            self._logger.info(
+                "style learning skipped: no messages group=%s", group
+            )
             return False
 
         profile = distill_style(
             self._client, messages, self._max_chars
         )
-        if not profile:
+        if not profile.strip():
             return False
 
         now = self._clock()
@@ -205,7 +228,8 @@ class StyleLearner:
             self._style_dir, group, profile, now
         )
         self._state.update_group(
-            group, last_style_ts=now.isoformat()
+            group,
+            last_style_window_start=window_start.isoformat(),
         )
         self._logger.info(
             "style refreshed: group=%s chars=%d messages=%d path=%s",

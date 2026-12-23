@@ -6,6 +6,8 @@ from bridge.monitor import Monitor, MonitorDeps
 from config import load_config
 from core.chat import ChatResult
 from core.quota import QUOTA_NOTICE, QuotaDecision, QuotaStore
+from bridge.quotes import ImageQuoteResult
+from transport.base import QuotedMessage
 
 TITLE = OcrRow("bot-test （2）", 697, 92, 163, 33)
 BASE = {
@@ -40,10 +42,12 @@ class FakeChat:
         self.reply = reply
         self.error = error
         self.calls = []
+        self.quotes = []
         self.on_call = None
 
-    def handle_group_message(self, group, sender, text):
+    def handle_group_message(self, group, sender, text, quote=None):
         self.calls.append((group, sender, text))
+        self.quotes.append(quote)
         if self.on_call:
             self.on_call(self)
         return ChatResult(reply=self.reply, error=self.error)
@@ -130,6 +134,8 @@ def make_monitor(
     refresh_chat=None,
     switch_chat_refresh=None,
     focus_chat=None,
+    quote_resolver=None,
+    quote_row_checker=None,
 ):
     capture = FakeCapture(frames)
     chat = FakeChat(reply=reply, error=error)
@@ -151,6 +157,8 @@ def make_monitor(
         refresh_chat=refresh_chat,
         switch_chat_refresh=switch_chat_refresh,
         focus_chat=focus_chat,
+        quote_resolver=quote_resolver,
+        quote_row_checker=quote_row_checker,
     )
     return Monitor(deps), capture, chat, sender
 
@@ -652,3 +660,201 @@ def test_monitor_focuses_when_other_chat_open_before_whitelist_seen():
     mon.tick()
     assert chat.calls == [("bot-test", "DustinQ", "测试")]
     assert sender.sent == ["你好呀"]
+
+
+
+
+class FakeResolver:
+    def __init__(self, text=None, image_result=None, fail=False):
+        self.text = text
+        self.image_result = image_result
+        self.fail = fail
+        self.text_calls = []
+        self.image_calls = []
+
+    def resolve_text(self, sender, snippet, truncated):
+        self.text_calls.append((sender, snippet, truncated))
+        if self.fail:
+            raise RuntimeError("resolver down")
+        return self.text if self.text is not None else snippet
+
+    def resolve_image(self, sender, image, rows, label_row=None):
+        self.image_calls.append((sender, label_row))
+        if self.fail:
+            raise RuntimeError("resolver down")
+        return self.image_result or ImageQuoteResult(False, None)
+
+
+def muted_checker(*rows):
+    targets = set(rows)
+    return lambda image: (lambda row: row in targets)
+
+
+def test_quote_text_attaches_to_at_message_without_ui_for_short_quote():
+    quote_row = OcrRow("小齐哥：就这个群 别的没有", 762, 570, 240, 27)
+    collector = FakeCollector()
+    resolver = FakeResolver()
+    mon, _, chat, sender = make_monitor(
+        [
+            frame(),
+            frame(message_rows("@小齐哥 问个问题", 500), [quote_row]),
+        ],
+        collector=collector,
+        quote_resolver=resolver,
+        quote_row_checker=muted_checker(quote_row),
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "问个问题")]
+    assert chat.quotes == [
+        QuotedMessage(sender="小齐哥", text="就这个群 别的没有", kind="text")
+    ]
+    assert resolver.text_calls == []
+    assert resolver.image_calls == []
+    assert collector.appends == [("bot-test", "DustinQ", "@小齐哥 问个问题")]
+    assert sender.sent == ["你好呀"]
+
+
+def test_truncated_quote_uses_resolver_text():
+    q1 = OcrRow("小齐哥：《加班志》工位灯火到三更，谁把青春换虚", 758, 560, 565, 34)
+    q2 = OcrRow("名。群里点赞抢头名，方案改了七遍整，只因领导.", 762, 595, 573, 31)
+    resolver = FakeResolver(text="完整原文")
+    mon, _, chat, _ = make_monitor(
+        [frame(), frame(message_rows("@小齐哥 问个问题", 500), [q1, q2])],
+        quote_resolver=resolver,
+        quote_row_checker=muted_checker(q1, q2),
+    )
+    mon.tick()
+    mon.tick()
+    snippet = "《加班志》工位灯火到三更，谁把青春换虚\n名。群里点赞抢头名，方案改了七遍整，只因领导."
+    assert resolver.text_calls == [("小齐哥", snippet, True)]
+    assert chat.quotes == [
+        QuotedMessage(sender="小齐哥", text="完整原文", kind="text")
+    ]
+
+
+def test_image_quote_uses_resolver_image_result():
+    label = OcrRow("DustinQ：", 762, 570, 103, 27)
+    resolver = FakeResolver(
+        image_result=ImageQuoteResult(True, "data:image/jpeg;base64,AAA")
+    )
+    mon, _, chat, _ = make_monitor(
+        [frame(), frame(message_rows("@小齐哥 这是什么车", 500), [label])],
+        quote_resolver=resolver,
+        quote_row_checker=muted_checker(label),
+    )
+    mon.tick()
+    mon.tick()
+    assert resolver.image_calls[0][0] == "DustinQ"
+    assert chat.quotes == [
+        QuotedMessage(
+            sender="DustinQ",
+            image_data_url="data:image/jpeg;base64,AAA",
+            kind="image",
+        )
+    ]
+
+
+def test_image_quote_failure_maps_to_failed_image_or_unknown():
+    label = OcrRow("DustinQ：", 762, 570, 103, 27)
+    for result, expected_kind in (
+        (ImageQuoteResult(True, None), "image"),
+        (ImageQuoteResult(False, None), "unknown"),
+    ):
+        resolver = FakeResolver(image_result=result)
+        mon, _, chat, _ = make_monitor(
+            [frame(), frame(message_rows("@小齐哥 这是什么车", 500), [label])],
+            quote_resolver=resolver,
+            quote_row_checker=muted_checker(label),
+        )
+        mon.tick()
+        mon.tick()
+        assert chat.quotes == [
+            QuotedMessage(sender="DustinQ", kind=expected_kind)
+        ]
+
+
+def test_non_at_quote_message_does_not_call_resolver():
+    q1 = OcrRow("小齐哥：《加班志》工位灯火到三更，谁把青春换虚", 758, 560, 565, 34)
+    q2 = OcrRow("名。群里点赞抢头名，方案改了七遍整，只因领导.", 762, 595, 573, 31)
+    resolver = FakeResolver(text="完整原文")
+    collector = FakeCollector()
+    mon, _, chat, sender = make_monitor(
+        [frame(), frame(message_rows("普通消息", 500), [q1, q2])],
+        collector=collector,
+        quote_resolver=resolver,
+        quote_row_checker=muted_checker(q1, q2),
+    )
+    mon.tick()
+    mon.tick()
+    assert resolver.text_calls == []
+    assert resolver.image_calls == []
+    assert chat.calls == []
+    assert sender.sent == []
+    assert collector.appends == [("bot-test", "DustinQ", "普通消息")]
+
+
+def test_quote_only_mention_is_answered():
+    label = OcrRow("DustinQ：", 762, 570, 103, 27)
+    resolver = FakeResolver(
+        image_result=ImageQuoteResult(True, "data:image/jpeg;base64,AAA")
+    )
+    mon, _, chat, sender = make_monitor(
+        [frame(), frame(message_rows("@小齐哥", 500), [label])],
+        quote_resolver=resolver,
+        quote_row_checker=muted_checker(label),
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "")]
+    assert chat.quotes[0].kind == "image"
+    assert sender.sent == ["你好呀"]
+
+
+def test_stale_refresh_skipped_when_frame_has_at_mention_with_quote():
+    refreshes = []
+    quote_row = OcrRow("小齐哥：就这个群 别的没有", 762, 570, 240, 27)
+    sidebar_ok = [
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow("DustinQ：hello", 235, 178, 300, 31),
+    ]
+    sidebar_stale = [
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow("DustinQ：别的", 235, 178, 300, 31),
+    ]
+    first = FakeImage([TITLE, *sidebar_ok, *message_rows("hello", 300)])
+    second = FakeImage(
+        [
+            TITLE,
+            *sidebar_stale,
+            *message_rows("hello", 300),
+            *message_rows("@小齐哥 问个问题", 500),
+            quote_row,
+        ]
+    )
+    mon, _, chat, _ = make_monitor(
+        [first, second],
+        refresh_chat=lambda: refreshes.append(1),
+        quote_resolver=FakeResolver(),
+        quote_row_checker=muted_checker(quote_row),
+    )
+    mon.tick()
+    mon.tick()
+    assert refreshes == []
+    assert chat.calls == [("bot-test", "DustinQ", "问个问题")]
+    assert chat.quotes[0].text == "就这个群 别的没有"
+
+
+def test_resolver_exception_falls_back_to_snippet():
+    quote_text = "《加班志》工位灯火到三更，谁把青春换虚…"
+    quote_row = OcrRow("小齐哥：" + quote_text, 762, 570, 400, 34)
+    mon, _, chat, _ = make_monitor(
+        [frame(), frame(message_rows("@小齐哥 问个问题", 500), [quote_row])],
+        quote_resolver=FakeResolver(fail=True),
+        quote_row_checker=muted_checker(quote_row),
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.quotes == [
+        QuotedMessage(sender="小齐哥", text=quote_text, kind="text")
+    ]

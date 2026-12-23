@@ -270,3 +270,13 @@ def test_build_monitor_disables_auto_focus_when_unset(
     config = load_config({**BASE, "LEARNING_ENABLED": "false"})
     monitor, _ = build_monitor(config, logging.getLogger("test"))
     assert monitor._transport._focus_chat is None
+
+
+def test_build_monitor_wires_quote_resolver_and_row_checker(tmp_path, monkeypatch):
+    import app as app_module
+
+    monkeypatch.chdir(tmp_path)
+    config = load_config({**BASE, "LEARNING_ENABLED": "false"})
+    monitor, _ = build_monitor(config, logging.getLogger("test"))
+    assert isinstance(monitor._transport._quote_resolver, app_module.QuoteResolver)
+    assert monitor._transport._quote_row_checker is app_module.build_quote_row_checker

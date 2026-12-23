@@ -24,9 +24,28 @@ def test_learning_config_defaults():
     assert cfg.learning_enabled is True
     assert cfg.learning_store_chat_log is True
     assert cfg.chat_log_dir == "runtime/chat_log"
-    assert cfg.learning_retention_days == 180
+    assert cfg.learning_retention_days == 7
     assert cfg.learning_max_messages == 200000
     assert cfg.learning_excluded_members == ()
+    assert cfg.learning_weekly_day == 0
+    assert cfg.learning_weekly_hour == 0
+
+
+def test_learning_weekly_config_validation():
+    cfg = load_config(
+        {**BASE, "LEARNING_WEEKLY_DAY": "6", "LEARNING_WEEKLY_HOUR": "23"}
+    )
+    assert cfg.learning_weekly_day == 6
+    assert cfg.learning_weekly_hour == 23
+    for env in (
+        {"LEARNING_WEEKLY_DAY": "7"},
+        {"LEARNING_WEEKLY_DAY": "-1"},
+        {"LEARNING_WEEKLY_DAY": "x"},
+        {"LEARNING_WEEKLY_HOUR": "24"},
+        {"LEARNING_WEEKLY_HOUR": "-1"},
+    ):
+        with pytest.raises(ConfigError):
+            load_config({**BASE, **env})
 
 
 def test_quote_config_defaults():

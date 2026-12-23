@@ -1,5 +1,136 @@
 # wxbot 当前进度（2026-12-23）
 
+## 待办工作项
+
+### TODO-2026-12-23：正式群聊天日志只保留 1 天 + 每天 00:00 学习前一天记录
+
+- 状态：**已完成（2026-12-23 18:35）**。用户当天改为：聊天日志保留 7 天；每周一 00:00
+  学习上一个完整周；学习产出包含语言风格 + 近 7 天群聊关键近况；实现见下方「最新更新」。
+  设计 `docs/superpowers/specs/2026-12-23-wxbot-weekly-learning-design.md`，计划
+  `docs/superpowers/plans/2026-12-23-wxbot-weekly-learning.md`。
+
+## 最新更新（2026-12-23 18:35：每周学习 + 7 天日志保留上线）
+
+- 需求（用户 2026-12-23 调整）：聊天日志保留 7 天；每周学习一次，学习前 7 天聊天记录；
+  除语言风格外，还要提炼群聊关键背景/近况（如某成员在聊装修、碰到问题），让机器人
+  在任意群友提问时都能用上。
+- 调度：`latest_weekly_window()` 按固定周界计算最近一个已过周界 `B`（默认周一 00:00
+  本地时间）对应窗口 `[B-7 天, B)`；`LearningScheduler` 每个 tick（300s）对当前群
+  运行画像与群聊参考学习，已学过的窗口不重复；失败/离线后下一个 tick 自动补学最近
+  一个完整周；空窗口直接记状态不调 LLM。新增配置 `LEARNING_WEEKLY_DAY=0`（0=周一…
+  6=周日）、`LEARNING_WEEKLY_HOUR=0`，校验范围。旧阈值 `PROFILE_REFRESH_HOURS`、
+  `PROFILE_RUNS_PER_DAY`、`STYLE_REFRESH_DAYS`、`STYLE_MIN_NEW_MESSAGES` 保留解析但
+  不再驱动调度；`LEARNING_WARMUP_DAYS=3` 保留。
+- 状态：`runtime/learning_state.json` 每个群新增 `last_profile_window_start` /
+  `last_style_window_start`（窗口开始 ISO datetime），旧 `last_profile_ts` /
+  `last_style_ts` 不再写/读；旧状态缺新字段视为待学，无需迁移。清理由
+  `LearningScheduler` 在每个 tick 学习后执行，保护 `window_done` 尚未完成的学习器对应
+  的窗口起始日文件，两者都完成后按 7 天规则清理（今天 + 前 6 天）；`max_messages`
+  淘汰也不删受保护文件。`app.py` 不再在启动时一次性 cleanup。
+- 画像：`ProfileLearner.run_once(group, window_start, window_end)` 用
+  `ChatCollector.read_range` 读取窗口内记录，按 `PROFILE_BATCH_MESSAGES` /
+  `PROFILE_BATCH_CHARS` 分块抽取并合并进已有画像（事实跨周累积）；任一块失败不推进
+  窗口状态；`EXTRACTION_SYSTEM` 明确近况包含近期在做的事、计划、遇到的问题。
+- 群聊参考：`StyleLearner.run_once(group, window_start, window_end, force=False)`
+  读取窗口内记录 + 手动语料目录，一次 LLM 生成两段式 `runtime/style/<群>/profile.md`
+  （旧版仍存 history 最多 5 份）：
+  `## 群内语言参考`（称呼/昵称/梗/黑话/口头禅/表达示例，不模仿个人语气）+
+  `## 群聊近况`（每条一句、群内称呼开头，如「张三：最近在聊装修，……」，只写明确
+  说过的、过滤隐私敏感）。全文 ≤1200 字；空输出不覆盖旧文件且不记窗口状态以便重试；
+  空窗口记状态跳过；预热未完成（`warmup_complete` 非真）不运行不记状态，预热完成后
+  同一窗口可补跑。`tools/build_style.py` 复用同一 `distill_style` 并更新描述。
+- 提示词：`core/prompt.py` 的参考段标题改为
+  `群聊参考（群友称呼、梗和近 7 天群聊近况，仅作背景参考，人设优先）：`，行为边界改为
+  「群聊参考只用于理解群友称呼、梗和近况背景，话题相关时可自然接上，不要生硬复述或
+  暴露这是学习资料」，裁剪顺序不变。
+- 测试：宿主与 guest 均 `./venv/bin/pytest -q` → **312 passed, 2 skipped**（新增周窗口
+  计算、分块、失败重试、空窗口、两段式参考、窗口过滤、空白回复保留旧文件、read_range
+  坏时间戳/带时区时间戳/非对象 JSON 行跳过、7 天清理与保护窗口/max_messages、scheduler
+  保护清理/跨周界清理保护、配置校验、prompt 标题与边界等测试）。最终 fresh reviewer
+  审查 Critical 0 / Important 2 已修复（带时区 ts 与非对象 JSON 行不再让 read_range
+  抛异常；预热完成检查提前到窗口去重/空窗口返回之前，预热完成后同一窗口可补跑风格参考）
+  + 2 个重新定级 Important 已修复（受保护超限测试收紧到真正超限并断言 warning；调度
+  跨周界时保护新窗口首日文件）。
+- 配置与部署：`LEARNING_RETENTION_DAYS` 默认值 180 → 7，`.env.example`、宿主 `.env`、
+  guest `.env` 均改为 7（未加解密输出）；代码已 rsync 到 guest（排除 runtime/logs/
+  venv/.env 等），18:29 guest 重启 PID 25474 验证首个 tick；审查修复后 18:43 再次
+  同步并重启，当前 PID **25672**，日志出现
+  `chat collector enabled; cleanup runs with weekly learning`，`guest_health.py`
+  `ok=true group=今年一起发大财`。
+- 实机验证（2026-12-23 18:34:25 首个调度 tick）：最近周界 2026-12-21 00:00，窗口
+  `[2026-12-14, 2026-12-21)`；家庭群窗口内实际有 1 条记录（`2026-12-19.jsonl`），
+  日志 `profiles updated: group=今年一起发大财 records=1 chunks=1 members=0`，状态写入
+  `last_profile_window_start: "2026-12-14T00:00:00"`；`chat log cleanup removed 3 files`
+  （删除超过 7 天的 12-13、12-14、12-15 旧日志），`2026-12-19.jsonl` /
+  `2026-12-23.jsonl` 保留；群聊参考因家庭群预热未完成（`warmup_started_at`
+  2026-12-23T17:31:52，约 12-26 满 3 天）未写 `last_style_window_start`，此时窗口文件
+  仍受保护（属预期）。窗口内 `2026-12-19` 那 1 条导致该窗口被记为已学，不影响后续周。
+- 下一次自动学习：**2026-12-28 00:00** 学习窗口 `[2026-12-21, 2026-12-28)`；届时画像
+  先运行时满 3 天写 `warmup_complete`，同一 tick 内群聊参考随后补跑首次生成两段式参考。
+- 部署注意：宿主工作区仍保留上一轮引用/识图未提交改动 + 本轮周学习改动，均未提交
+  （用户未要求 commit）；`docs/superpowers/specs/2026-12-23-wxbot-weekly-learning-design.md`
+  与 plan `2026-12-23-wxbot-weekly-learning.md` 未入库。
+
+## 最新更新（2026-12-23 17:38：切换到正式群「今年一起发大财💸」+ 审查修复）
+
+- 切换时间：2026-12-23 17:31:52（guest 本地时间）；已把 `ALLOWED_GROUPS` 改为仅
+  `今年一起发大财💸`（移出 `bot-test`）、`AUTO_FOCUS_CHAT=今年一起发大财💸`，并
+  同步修改宿主 `.env`；guest 与宿主 `.gitignore` 下的 `runtime/learning_state.json`
+  中家庭群 `warmup_started_at` 重置为 `2026-12-23T17:31:52.279275`。
+- 17:32:43 重启后日志：`no whitelisted group active; attempting auto-focus` →
+  `auto-focus click sent`，`guest_health.py` `ok=true group=今年一起发大财`。当前
+  bot PID 25357（17:36:06 审查修复部署后重启）。家庭群进入新的 3 天学习预热，
+  预览/画像会开始按家庭群实时消息采集；回到 `bot-test` 需再次调整 `.env` 与状态。
+- 最终代码审查（fresh reviewer）Critical 0、Important 5，已全部修复并补 RED→GREEN
+  回归测试：短首行折叠引用前缀匹配、图片引用每次重新截屏定位、原图窗口必须为点击后
+  新出现且 Esc 后确认关闭（必要时二次 Esc）、OCR 回退滚动拼接跨起始块、右键「复制」
+  菜单异常时 Esc 关闭；测试 **295 passed, 2 skipped**（宿主与 guest），已同步到 guest。
+
+## 最新更新（2026-12-23 17:25：引用消息读取 + 图片引用识图上线）
+
+- 触发条件：消息同时「引用某条消息」+ `@小齐哥`；非 @ 引用消息只被动解析引用块，
+  不操作界面、不回复，引用块不再成为独立消息或 collector 噪声；空问题（仅引用+@）也响应。
+- 文字引用：短引用（未折叠）直接读引用块灰色文字；折叠长引用（末尾省略号或 ≥30 字）
+  右键引用块 →「定位到原文位置」→ 右键原消息「复制」读剪贴板取全文（失败回退 OCR
+  跨相邻消息块拼接 + 最多 2 次小步滚动合并）；结束点「回到引用位置」/「跳转到最新消息」
+  并 `scroll_chat_to_bottom`，失败退回引用块可见片段。布局解析用像素亮度区分灰色引用块
+  （`bridge/capture.py` `image_pixels`/`is_muted_row`）；注意发送者昵称也是灰色，不能按
+  muted 排除发送者候选（实机修复）。
+- 图片引用：解析器在引用块标签右侧/下方按与背景色差找缩略图（排除 OCR 文字行、搜索宽度
+  限半个聊天区、最小 20px）→ 点击打开「图片和视频」窗口 → 截取窗口内原图内容区（长边
+  ≤1280、JPEG 0.85）→ 当前轮 OpenAI 多模态 `content`（`text` + `image_url` data URL）发
+  `deepseek-flash`（超时 45s）→ Esc 关闭并恢复原位；读取失败标 `[引用 X 的图片（读取失败）]`，
+  非图片引用标 `[引用 X 的消息]`。引用文字写入 `GroupMemory`，图片只附当前轮。
+- 新增/修改：`bridge/quotes.py`（`QuoteResolver`、`find_quote_label_row`、
+  `extract_original_text`、`merge_ocr_text`、`locate_thumbnail`）、`bridge/layout.py`
+  （`ParsedQuote` 挂载、`split_quote_label`、折叠判定、stale 引用感知）、
+  `bridge/capture.py`（`PixelBuffer`/`BBox`/像素与 JPEG 工具）、`bridge/window.py`
+  （图片查看器窗口选择）、`transport/base.py`（`QuotedMessage`/`Message.quote`）、
+  `transport/visual.py`（仅 @ 消息解析引用、stale 跳过）、`core/chat.py`
+  （`format_user_text` + 多模态 content）、`core/runtime.py`、`bridge/monitor.py`、
+  `app.py`（剪贴板读取、`scroll_chat_lines`、`QuoteResolver` 接线、超时 45s）。
+- 测试：`./venv/bin/pytest -q` → **288 passed, 2 skipped**（宿主与 guest 均通过）。
+- 部署：guest 同步全部改动并重启，PID 25228（17:22:46 启动），`guest_health.py`
+  `ok=true`、`group=bot-test`。
+- 实机验证：
+  - 停 bot 离线调用解析器：引用《加班志》返回 160 字精确全文（8.76s，含分段与
+    「要卷？先卷本事。别卷工时。」），恢复原位无浮层；引用车图截得 193KB JPEG（2.83s，
+    Esc 关闭、画面未动）；真实截图发 `deepseek-flash` 返回「道奇挑战者（Dodge Challenger）」。
+  - 17:23:37 引用车图 + `@小齐哥 这是什么车`：`quote image captured chars=257775` →
+    `quote resolved kind=image sender=DustinQ image=True`，sender=DustinQ，回复 137 字
+    `send chunk=1/1 ok=True`。
+  - 17:24:14 引用咖啡菜单图 + `@小齐哥 这咖啡好喝吗`：`quote image captured chars=107291`
+    → kind=image，回复 179 字（识别到波奎特/翡翠庄园手冲），`send ok=True`。
+  - 17:22 修复前曾出现 `kind=unknown`、`sender=群成员`、消息文本混入昵称与重复回复：
+    根因是发送者昵称同为灰色被 `is_muted` 排除导致块边界漂移；已移除该排除并补
+    `test_muted_sender_row_still_recognized_and_quote_attaches` 与连续消息回归测试。
+- 已知限制/注意：
+  - 图片引用缩略图当前受最小 20px/半聊天区宽度约束；极宽或极小缩略图可能漏检（当前
+    实测车图 45×80、咖啡图 74×22 均正常）。
+  - 回复发送时偶发 `quote block not confirmed; falling back`（既有原生引用发送目标定位
+    问题，回复仍 send ok），不影响引用读取与识图。
+  - 跳转/打开原图期间 poll 阻塞约 2–9 秒，期间新消息留到下一轮处理。
+
 ## 最新状态（2026-12-23：无头 macOS VM 方案 + 新人设）
 
 - 方案：按 `dq_bot_advise.txt` / `docs/superpowers/specs/2026-12-17-wxbot-macos-vm-design.md`，
@@ -26,7 +157,7 @@
   - 仓库在 `/Volumes/work/repo/wxbot`，Python 3.11 framework/venv 与
     `WeChat.app` 从宿主复制；WeChat 已从宿主退出并登录同一小号（小齐哥）。
   - LaunchAgent `~/Library/LaunchAgents/com.wxbot.plist` → `run.sh`，KeepAlive；
-    当前 PID 24630（2026-12-23 13:16 代码审查修复后重启，实际以 guest
+    当前 PID 25228（2026-12-23 17:22 引用/识图功能部署后重启，实际以 guest
     `launchctl print gui/501/com.wxbot` 或 `runtime/wxbot.lock` 为准），监视 `bot-test` 群。
   - TCC 已通过 guest 系统弹窗授权：屏幕录制 + 辅助功能（`python3`，client
     `/Library/Frameworks/Python.framework/Versions/3.11/bin/python3.11`）。

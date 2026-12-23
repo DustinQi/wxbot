@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from typing import Any
 
 WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
+VIEWER_MIN_WINDOW_SIZE = 200.0
+VIEWER_TITLE_TOKENS = ("图片", "视频")
 
 
 @dataclass(frozen=True)
@@ -43,6 +45,107 @@ def select_main_window(
                 height=height,
             )
     return best
+
+
+def select_viewer_window(
+    windows: Sequence[Mapping[str, Any]],
+    pid: int,
+    main_window_id: int = 0,
+    exclude_ids: Sequence[int] = (),
+) -> WindowInfo | None:
+    best: WindowInfo | None = None
+    best_area = 0.0
+    excluded = set(exclude_ids)
+
+    for window in windows:
+        if window.get("kCGWindowOwnerPID") != pid:
+            continue
+        if window.get("kCGWindowLayer") != 0:
+            continue
+        if window.get("kCGWindowIsOnscreen") is False:
+            continue
+        number = int(window.get("kCGWindowNumber", 0))
+        if main_window_id and number == main_window_id:
+            continue
+        if number in excluded:
+            continue
+        title = str(window.get("kCGWindowName") or "")
+        if not any(token in title for token in VIEWER_TITLE_TOKENS):
+            continue
+        bounds = window.get("kCGWindowBounds") or {}
+        width = float(bounds.get("Width", 0))
+        height = float(bounds.get("Height", 0))
+        if (
+            width < VIEWER_MIN_WINDOW_SIZE
+            or height < VIEWER_MIN_WINDOW_SIZE
+        ):
+            continue
+        area = width * height
+        if area > best_area:
+            best_area = area
+            best = WindowInfo(
+                window_id=number,
+                x=float(bounds.get("X", 0)),
+                y=float(bounds.get("Y", 0)),
+                width=width,
+                height=height,
+            )
+    return best
+
+
+def list_wechat_window_ids(
+    bundle_id: str = WECHAT_BUNDLE_ID,
+) -> set[int]:
+    from AppKit import NSRunningApplication
+    from Quartz import (
+        CGWindowListCopyWindowInfo,
+        kCGNullWindowID,
+        kCGWindowListOptionAll,
+    )
+
+    apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_(
+        bundle_id
+    )
+    if not apps:
+        return set()
+    pid = apps[0].processIdentifier()
+    windows = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionAll, kCGNullWindowID
+    ) or []
+    return {
+        int(window.get("kCGWindowNumber", 0))
+        for window in windows
+        if window.get("kCGWindowOwnerPID") == pid
+    }
+
+
+def find_viewer_window(
+    main_window_id: int,
+    bundle_id: str = WECHAT_BUNDLE_ID,
+    exclude_ids: Sequence[int] = (),
+) -> WindowInfo | None:
+    from AppKit import NSRunningApplication
+    from Quartz import (
+        CGWindowListCopyWindowInfo,
+        kCGNullWindowID,
+        kCGWindowListOptionAll,
+    )
+
+    apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_(
+        bundle_id
+    )
+    if not apps:
+        return None
+    pid = apps[0].processIdentifier()
+    windows = CGWindowListCopyWindowInfo(
+        kCGWindowListOptionAll, kCGNullWindowID
+    )
+    return select_viewer_window(
+        windows or [],
+        pid,
+        main_window_id=main_window_id,
+        exclude_ids=exclude_ids,
+    )
 
 
 def find_wechat_window(bundle_id: str = WECHAT_BUNDLE_ID) -> WindowInfo | None:

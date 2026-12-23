@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from core.deepseek import DeepSeekError
 from core.memory import GroupMemory
+from transport.base import QuotedMessage
 
 ERROR_NOTICE = "小齐哥暂时走神了，稍后再聊"
 FALLBACK_SYSTEM = (
@@ -21,6 +22,22 @@ FALLBACK_SYSTEM = (
 class ChatResult:
     reply: str | None
     error: str | None = None
+
+
+def format_user_text(
+    text: str, quote: QuotedMessage | None
+) -> str:
+    if quote is None:
+        return text
+    if quote.kind == "text" and quote.text:
+        quoted = f"[引用 {quote.sender} 的消息：{quote.text}]"
+    elif quote.kind == "image" and quote.image_data_url:
+        quoted = f"[引用 {quote.sender} 的图片]"
+    elif quote.kind == "image":
+        quoted = f"[引用 {quote.sender} 的图片（读取失败）]"
+    else:
+        quoted = f"[引用 {quote.sender} 的消息]"
+    return f"{quoted}\n{text}" if text else quoted
 
 
 class ChatService:
@@ -46,10 +63,15 @@ class ChatService:
         self._logger = logger
 
     def handle_group_message(
-        self, group: str, sender: str, text: str
+        self,
+        group: str,
+        sender: str,
+        text: str,
+        quote: QuotedMessage | None = None,
     ) -> ChatResult:
+        display_text = format_user_text(text, quote)
         self._memory.clear_if_expired(group)
-        self._memory.append_user(group, sender, text)
+        self._memory.append_user(group, sender, display_text)
         if self._prompt_builder is not None:
             try:
                 system = self._prompt_builder.build(group, sender)
@@ -63,6 +85,23 @@ class ChatService:
             system = self._system_prompt
         messages = [{"role": "system", "content": system}]
         messages.extend(self._memory.get_messages(group))
+        if (
+            quote is not None
+            and quote.image_data_url
+            and messages
+            and messages[-1].get("role") == "user"
+        ):
+            text_content = messages[-1].get("content", "")
+            messages[-1] = {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": text_content},
+                    {
+                        "type": "image_url",
+                        "image_url": {"url": quote.image_data_url},
+                    },
+                ],
+            }
 
         try:
             reply = self._client.reply(messages)

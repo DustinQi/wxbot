@@ -15,13 +15,24 @@ from bridge.capture import (
     capture_region_image,
     capture_window_image,
     cleanup_captures,
+    crop_image,
+    encode_image_data_url,
+    image_pixels,
     image_size,
+    is_muted_row,
     save_debug_capture,
 )
 from bridge.dedupe import MessageTracker
 from bridge.monitor import Monitor, MonitorDeps
 from bridge.ocr import recognize
-from bridge.window import WECHAT_BUNDLE_ID, find_wechat_window, set_minimized
+from bridge.quotes import QuoteResolver, QuoteResolverDeps
+from bridge.window import (
+    WECHAT_BUNDLE_ID,
+    find_viewer_window,
+    find_wechat_window,
+    list_wechat_window_ids,
+    set_minimized,
+)
 from config import Config, load_config
 from core.chat import ChatService
 from core.collector import ChatCollector
@@ -100,7 +111,7 @@ def capture_current_window(logger=None) -> Any:
     return capture_window_image(window.window_id)
 
 
-def scroll_chat_to_bottom(window=None) -> None:
+def scroll_chat_lines(lines: int, window=None) -> None:
     try:
         from Quartz import (
             CGEventCreate,
@@ -126,18 +137,27 @@ def scroll_chat_to_bottom(window=None) -> None:
         move = CGEventCreateMouseEvent(None, kCGEventMouseMoved, (x, y), 0)
         CGEventPost(kCGHIDEventTap, move)
         time.sleep(0.03)
-        for _ in range(2):
-            event = CGEventCreateScrollWheelEvent(
-                None, kCGScrollEventUnitLine, 1, -50
-            )
-            CGEventPost(kCGHIDEventTap, event)
-            time.sleep(0.08)
-        time.sleep(0.1)
+        event = CGEventCreateScrollWheelEvent(
+            None, kCGScrollEventUnitLine, 1, -int(lines)
+        )
+        CGEventPost(kCGHIDEventTap, event)
+        time.sleep(0.08)
     finally:
         try:
             CGWarpMouseCursorPosition(original)
         except Exception:
             pass
+
+
+def scroll_chat_to_bottom(window=None) -> None:
+    if window is None:
+        window = find_wechat_window()
+    if window is None:
+        return
+    scroll_chat_lines(50, window)
+    time.sleep(0.08)
+    scroll_chat_lines(50, window)
+    time.sleep(0.1)
 
 
 def switch_chat_and_back(
@@ -332,6 +352,20 @@ def capture_full_screen() -> tuple[Any, float, float]:
     return capture_region_image(0, 0, width, height), width, height
 
 
+def read_clipboard_text() -> str:
+    from AppKit import NSPasteboard, NSPasteboardTypeString
+
+    value = NSPasteboard.generalPasteboard().stringForType_(
+        NSPasteboardTypeString
+    )
+    return str(value) if value else ""
+
+
+def build_quote_row_checker(image):
+    pixels = image_pixels(image)
+    return lambda row: is_muted_row(pixels, row)
+
+
 def paste_text(text: str) -> None:
     from AppKit import NSPasteboard, NSPasteboardTypeString
     from Quartz import (
@@ -449,7 +483,7 @@ def build_monitor(
         api_key=config.deepseek_api_key,
         model=config.deepseek_model,
         base_url=config.deepseek_base_url,
-        timeout_s=20.0,
+        timeout_s=45.0,
         max_attempts=3,
         logger=logger,
         tool_executor=tool_executor,
@@ -497,9 +531,8 @@ def build_monitor(
             state=state,
             logger=logger,
         )
-        removed = collector.cleanup()
         logger.info(
-            "chat collector enabled; cleaned %d old files", removed
+            "chat collector enabled; cleanup runs with weekly learning"
         )
     quota = QuotaStore(
         path=config.quota_file,
@@ -530,6 +563,37 @@ def build_monitor(
                 logger=logger,
             )
 
+    quote_resolver = QuoteResolver(
+        QuoteResolverDeps(
+            get_window=find_wechat_window,
+            capture_window=lambda window: capture_window_image(
+                window.window_id
+            ),
+            capture_screen=capture_full_screen,
+            ocr=recognize,
+            image_size=image_size,
+            image_pixels=image_pixels,
+            click=click_at,
+            right_click=right_click_at,
+            press_escape=press_escape,
+            activate=activate_wechat,
+            sleep=time.sleep,
+            restore_bottom=scroll_chat_to_bottom,
+            is_muted=is_muted_row,
+            scroll_chat=scroll_chat_lines,
+            read_clipboard=read_clipboard_text,
+            list_window_ids=list_wechat_window_ids,
+            find_viewer_window=lambda window, exclude_ids: find_viewer_window(
+                window.window_id, exclude_ids=exclude_ids
+            ),
+            encode_image_data_url=encode_image_data_url,
+            crop_image=crop_image,
+            chat_pane_x_ratio=config.chat_pane_x_ratio,
+            bot_nickname=config.bot_nickname,
+            bot_nickname_aliases=config.bot_nickname_aliases,
+            logger=logger,
+        )
+    )
     deps = MonitorDeps(
         capture=lambda: capture_current_window(logger),
         ocr=build_ocr(config, logger),
@@ -545,6 +609,8 @@ def build_monitor(
         refresh_chat=refresh_chat,
         switch_chat_refresh=switch_refresh,
         focus_chat=focus_chat_cb,
+        quote_resolver=quote_resolver,
+        quote_row_checker=build_quote_row_checker,
     )
     monitor = Monitor(deps)
     scheduler = None
@@ -580,6 +646,9 @@ def build_monitor(
             group_provider=lambda: monitor.current_group,
             interval_s=config.learning_check_seconds,
             logger=logger,
+            collector=collector,
+            weekly_day=config.learning_weekly_day,
+            weekly_hour=config.learning_weekly_hour,
         )
     return monitor, scheduler
 

@@ -17,6 +17,16 @@ class OcrRow:
 
 
 @dataclass(frozen=True)
+class ParsedQuote:
+    sender: str
+    text: str
+    truncated: bool
+    has_image_hint: bool
+    label_row: OcrRow
+    rows: tuple[OcrRow, ...]
+
+
+@dataclass(frozen=True)
 class ParsedMessage:
     group: str
     sender: str
@@ -27,3 +37,5 @@ class ParsedMessage:
     x: float = 0.0
     w: float = 0.0
     h: float = 0.0
+    bottom: float = 0.0
+    quote: ParsedQuote | None = None

@@ -2,13 +2,29 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict, deque
-from collections.abc import Callable, Sequence
-from datetime import datetime
+from collections.abc import Callable, Mapping, Sequence
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from bridge.layout import normalize_sender
 from core.learning_state import LearningState, group_key
+
+
+def _local_naive(value: datetime) -> datetime:
+    if value.tzinfo is not None:
+        return value.astimezone().replace(tzinfo=None)
+    return value
+
+
+def _parse_ts(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    try:
+        value = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return _local_naive(value)
 
 
 class ChatCollector:
@@ -109,12 +125,43 @@ class ChatCollector:
                 if not line:
                     continue
                 try:
-                    records.append(json.loads(line))
+                    record = json.loads(line)
                 except json.JSONDecodeError:
                     if self._logger is not None:
                         self._logger.warning(
                             "skipping malformed chat log line in %s", path
                         )
+                    continue
+                if not isinstance(record, dict):
+                    if self._logger is not None:
+                        self._logger.warning(
+                            "skipping malformed chat log line in %s", path
+                        )
+                    continue
+                records.append(record)
+        return records
+
+    @staticmethod
+    def _slice(
+        records: list[dict[str, Any]],
+        limit: int | None,
+        max_chars: int | None,
+    ) -> list[dict[str, Any]]:
+        if limit is not None:
+            if limit <= 0:
+                return []
+            records = records[-limit:]
+
+        if max_chars is not None and max_chars > 0:
+            selected: list[dict[str, Any]] = []
+            total = 0
+            for record in reversed(records):
+                text_len = len(str(record.get("text", "")))
+                if selected and total + text_len > max_chars:
+                    break
+                selected.append(record)
+                total += text_len
+            records = list(reversed(selected))
         return records
 
     def read_since(
@@ -131,21 +178,27 @@ class ChatCollector:
                 for record in records
                 if str(record.get("ts", "")) > since_iso
             ]
-        if limit <= 0:
-            return []
-        records = records[-limit:]
+        return self._slice(records, limit, max_chars)
 
-        if max_chars is not None and max_chars > 0:
-            selected: list[dict[str, Any]] = []
-            total = 0
-            for record in reversed(records):
-                text_len = len(str(record.get("text", "")))
-                if selected and total + text_len > max_chars:
-                    break
-                selected.append(record)
-                total += text_len
-            records = list(reversed(selected))
-        return records
+    def read_range(
+        self,
+        group: str,
+        start: datetime,
+        end: datetime,
+        limit: int | None = None,
+        max_chars: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """返回 start <= ts < end 的记录；坏 ts 跳过；再应用 limit/max_chars。"""
+        start_local = _local_naive(start)
+        end_local = _local_naive(end)
+        records: list[dict[str, Any]] = []
+        for record in self._read_records(group):
+            ts = _parse_ts(record.get("ts"))
+            if ts is None:
+                continue
+            if start_local <= ts < end_local:
+                records.append(record)
+        return self._slice(records, limit, max_chars)
 
     def recent(self, group: str, limit: int) -> list[dict[str, Any]]:
         return self.read_since(group, None, limit)
@@ -161,16 +214,31 @@ class ChatCollector:
         except OSError:
             return 0
 
-    def cleanup(self) -> int:
+    def cleanup(
+        self,
+        protect_from: Mapping[str, date] | None = None,
+    ) -> int:
         if not self._store or not self._dir.is_dir():
             return 0
 
+        protected = {
+            group_key(group): protect_date
+            for group, protect_date in (protect_from or {}).items()
+        }
         removed = 0
         today = self._clock().date()
+        keep_from = today - timedelta(
+            days=max(0, self._retention_days - 1)
+        )
         for directory in sorted(self._dir.iterdir()):
             if not directory.is_dir():
                 continue
+            protect_date = protected.get(directory.name)
+            min_keep = keep_from
+            if protect_date is not None:
+                min_keep = min(min_keep, protect_date)
             files = sorted(directory.glob("*.jsonl"))
+            dates: dict[Path, date] = {}
 
             for path in list(files):
                 try:
@@ -179,17 +247,32 @@ class ChatCollector:
                     ).date()
                 except ValueError:
                     continue
-                if (today - file_date).days > self._retention_days:
+                dates[path] = file_date
+                if file_date < min_keep:
                     path.unlink(missing_ok=True)
                     files.remove(path)
+                    dates.pop(path, None)
                     removed += 1
 
             counts = {path: self._count_lines(path) for path in files}
             total = sum(counts.values())
             while total > self._max_messages and len(files) > 1:
-                path = files.pop(0)
-                total -= counts[path]
-                path.unlink(missing_ok=True)
+                victim = None
+                for path in files:
+                    file_date = dates.get(path)
+                    if (
+                        protect_date is not None
+                        and file_date is not None
+                        and file_date >= protect_date
+                    ):
+                        continue
+                    victim = path
+                    break
+                if victim is None:
+                    break
+                files.remove(victim)
+                total -= counts[victim]
+                victim.unlink(missing_ok=True)
                 removed += 1
 
             if total > self._max_messages and self._logger is not None:

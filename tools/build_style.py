@@ -38,7 +38,8 @@ def corpus_paths(raw_paths: list[str]) -> list[Path]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description=(
-            "Distill a group's shared language habits into a prompt "
+            "Distill a group's shared language habits and recent "
+            "background into a prompt "
             "reference."
         )
     )

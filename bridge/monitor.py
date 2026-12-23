@@ -38,6 +38,10 @@ class MonitorDeps:
     refresh_chat: Callable[[], None] | None = None
     switch_chat_refresh: Callable[[], None] | None = None
     focus_chat: Callable[[], bool] | None = None
+    quote_resolver: Any = None
+    quote_row_checker: (
+        Callable[[Any], Callable[[OcrRow], bool]] | None
+    ) = None
 
 
 class Monitor:
@@ -54,6 +58,8 @@ class Monitor:
             refresh_chat=deps.refresh_chat,
             switch_chat_refresh=deps.switch_chat_refresh,
             focus_chat=deps.focus_chat,
+            quote_resolver=deps.quote_resolver,
+            quote_row_checker=deps.quote_row_checker,
         )
         self._runtime = BotRuntime(
             transport=self._transport,

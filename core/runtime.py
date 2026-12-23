@@ -83,6 +83,14 @@ class BotRuntime:
                     message.sender,
                     len(message.text),
                 )
+            if message.quote is not None:
+                self._logger.info(
+                    "message quote kind=%s sender=%s chars=%d image=%s",
+                    message.quote.kind,
+                    message.quote.sender,
+                    len(message.quote.text),
+                    bool(message.quote.image_data_url),
+                )
             if not message.is_at_me:
                 continue
             cleaned = strip_bot_mentions(
@@ -90,7 +98,7 @@ class BotRuntime:
                 config.bot_nickname,
                 config.bot_nickname_aliases,
             )
-            if not normalize_text(cleaned):
+            if not normalize_text(cleaned) and message.quote is None:
                 self._logger.info(
                     "ignoring empty mention from %s", message.sender
                 )
@@ -143,17 +151,32 @@ class BotRuntime:
             pending = self._pending.popleft()
             message = pending.message
             started = time.monotonic()
-            result = self._chat.handle_group_message(
-                message.group, message.sender, pending.text
-            )
+            if message.quote is not None:
+                result = self._chat.handle_group_message(
+                    message.group,
+                    message.sender,
+                    pending.text,
+                    quote=message.quote,
+                )
+            else:
+                result = self._chat.handle_group_message(
+                    message.group, message.sender, pending.text
+                )
             elapsed = time.monotonic() - started
+            quote_kind = (
+                message.quote.kind
+                if message.quote is not None
+                else "none"
+            )
             self._logger.info(
-                "chat group=%s sender=%s elapsed=%.2fs reply_chars=%d error=%s",
+                "chat group=%s sender=%s elapsed=%.2fs reply_chars=%d "
+                "error=%s quote=%s",
                 message.group,
                 message.sender,
                 elapsed,
                 len(result.reply) if result.reply else 0,
                 result.error,
+                quote_kind,
             )
             if result.error:
                 self._logger.error("chat error: %s", result.error)

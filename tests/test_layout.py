@@ -9,9 +9,10 @@ from bridge.layout import (
     parse_messages,
     preview_is_stale,
     sidebar_preview,
+    split_quote_label,
     strip_bot_mentions,
 )
-from bridge.models import OcrRow, ParsedMessage
+from bridge.models import OcrRow, ParsedMessage, ParsedQuote
 
 ROWS = [
     OcrRow("bot-test （2）", 697, 92, 163, 33),
@@ -281,3 +282,253 @@ def test_sidebar_preview_finds_merged_timestamp_title_row():
     assert sidebar_preview(
         rows, "今年一起发大财", 1760, 1280, 0.32
     ) == "新消息"
+
+
+def test_split_quote_label_handles_fullwidth_and_ascii_colon():
+    assert split_quote_label("小齐哥：就这个群 别的没有") == (
+        "小齐哥",
+        "就这个群 别的没有",
+    )
+    assert split_quote_label("DustinQ：") == ("DustinQ", "")
+    assert split_quote_label("DustinQ: @小齐哥 你好") == (
+        "DustinQ",
+        "@小齐哥 你好",
+    )
+    assert split_quote_label("没有冒号的一行") is None
+    assert split_quote_label(
+        "这是一个超过二十个字符的很长很长的发送者名称：内容"
+    ) is None
+
+
+def test_short_text_quote_attaches_to_preceding_message():
+    title = OcrRow("bot-test （2）", 629, 41, 163, 30)
+    sender = OcrRow("DustinQ", 739, 556, 91, 23)
+    question = OcrRow("@小齐哥 问个问题", 762, 613, 341, 35)
+    quote = OcrRow("小齐哥：就这个群 别的没有", 762, 689, 300, 27)
+    msgs = parse_messages(
+        [title, sender, question, quote],
+        1760,
+        1280,
+        "bot-test",
+        0.32,
+        is_muted=lambda row: row == quote,
+    )
+    assert len(msgs) == 1
+    message = msgs[0]
+    assert message.text == "@小齐哥 问个问题"
+    assert message.direction == "in"
+    assert message.quote is not None
+    assert (message.quote.sender, message.quote.text) == (
+        "小齐哥",
+        "就这个群 别的没有",
+    )
+    assert message.quote.truncated is False
+    assert message.quote.has_image_hint is False
+    assert message.quote.label_row == quote
+    assert message.quote.rows == (quote,)
+
+
+def test_quote_rows_without_muted_predicate_keep_old_parsing():
+    rows = [
+        OcrRow("bot-test （2）", 629, 41, 163, 30),
+        OcrRow("@小齐哥 问个问题", 762, 613, 341, 35),
+        OcrRow("小齐哥：就这个群 别的没有", 762, 689, 300, 27),
+    ]
+    msgs = parse_messages(rows, 1760, 1280, "bot-test", 0.32)
+    assert [m.text for m in msgs] == [
+        "@小齐哥 问个问题",
+        "小齐哥：就这个群 别的没有",
+    ]
+    assert all(m.quote is None for m in msgs)
+
+
+def test_multiline_truncated_quote_joins_rows_and_flags_truncated():
+    q1 = OcrRow(
+        "小齐哥：《加班志》工位灯火到三更，谁把青春换虚",
+        758.6,
+        901,
+        565,
+        34,
+    )
+    q2 = OcrRow(
+        "名。群里点赞抢头名，方案改了七遍整，只因领导.",
+        762.4,
+        935,
+        573,
+        31,
+    )
+    rows = [
+        OcrRow("bot-test （2）", 629, 41, 163, 30),
+        OcrRow("@小齐哥 这是什么车知道吗", 762, 613, 341, 35),
+        q1,
+        q2,
+    ]
+    msgs = parse_messages(
+        rows,
+        1760,
+        1280,
+        "bot-test",
+        0.32,
+        is_muted=lambda row: row in (q1, q2),
+    )
+    assert len(msgs) == 1
+    quote = msgs[0].quote
+    assert quote is not None
+    assert quote.text == (
+        "《加班志》工位灯火到三更，谁把青春换虚\n"
+        "名。群里点赞抢头名，方案改了七遍整，只因领导."
+    )
+    assert quote.truncated is True
+    assert quote.has_image_hint is False
+    assert quote.label_row == q1
+    assert quote.rows == (q1, q2)
+
+
+def test_image_quote_label_only_sets_has_image_hint():
+    label = OcrRow("DustinQ：", 762, 689, 103, 27)
+    rows = [
+        OcrRow("bot-test （2）", 629, 41, 163, 30),
+        OcrRow("@小齐哥 这是什么车知道吗", 762, 613, 341, 35),
+        label,
+    ]
+    msgs = parse_messages(
+        rows,
+        1760,
+        1280,
+        "bot-test",
+        0.32,
+        is_muted=lambda row: row == label,
+    )
+    assert len(msgs) == 1
+    quote = msgs[0].quote
+    assert quote is not None
+    assert (quote.sender, quote.text) == ("DustinQ", "")
+    assert quote.has_image_hint is True
+    assert quote.truncated is False
+
+
+def test_outgoing_quote_block_attaches_to_outgoing_message():
+    out = OcrRow(
+        "你这就一句话，车呢？图呢？我是诗人，又不是神仙，隔",
+        880,
+        821,
+        701,
+        42,
+    )
+    qrow = OcrRow(
+        "DustinQ：@小齐哥 这是什么车知道吗", 1183, 935, 398, 27
+    )
+    msgs = parse_messages(
+        [OcrRow("bot-test （2）", 629, 41, 163, 30), out, qrow],
+        1760,
+        1280,
+        "bot-test",
+        0.32,
+        is_muted=lambda row: row == qrow,
+    )
+    assert len(msgs) == 1
+    assert msgs[0].direction == "out"
+    assert msgs[0].text.startswith("你这就一句话")
+    assert msgs[0].quote is not None
+    assert msgs[0].quote.sender == "DustinQ"
+    assert msgs[0].quote.text == "@小齐哥 这是什么车知道吗"
+
+
+def test_quote_block_at_top_without_message_is_dropped():
+    label = OcrRow("DustinQ：", 762, 200, 103, 27)
+    msgs = parse_messages(
+        [OcrRow("bot-test （2）", 629, 41, 163, 30), label],
+        1760,
+        1280,
+        "bot-test",
+        0.32,
+        is_muted=lambda row: row == label,
+    )
+    assert msgs == []
+
+
+def test_quote_overlay_labels_are_ignored_as_noise():
+    rows = [
+        OcrRow("bot-test （2）", 629, 41, 163, 30),
+        OcrRow("回到引用位置", 1498, 928, 182, 30),
+        OcrRow("跳转到最新消息", 1515, 927, 164, 26),
+        OcrRow("你好", 762, 400, 60, 30),
+    ]
+    msgs = parse_messages(rows, 1760, 1280, "bot-test", 0.32)
+    assert [m.text for m in msgs] == ["你好"]
+
+
+def test_parse_messages_records_message_bottom():
+    msgs = parse_messages(ROWS, 1896, 1416, "bot-test", 0.34)
+    assert msgs[0].bottom == 248  # "1" 行 y=226, h=22
+
+
+def test_preview_is_stale_matches_quote_text():
+    quote = ParsedQuote(
+        sender="小齐哥",
+        text="《加班志》工位灯火到三更",
+        truncated=True,
+        has_image_hint=False,
+        label_row=OcrRow("小齐哥：《加班志》", 0, 0, 10, 10),
+        rows=(),
+    )
+    message = ParsedMessage(
+        "bot-test",
+        "DustinQ",
+        "aaa",
+        "in",
+        0,
+        500,
+        quote=quote,
+    )
+    assert not preview_is_stale("《加班志》工位灯火到三更", [message])
+    assert preview_is_stale("新来的消息", [message])
+
+
+def test_muted_sender_row_still_recognized_and_quote_attaches():
+    title = OcrRow("bot-test （2）", 629.6, 41.4, 163, 31)
+    sender = OcrRow("DustinQ", 739.6, 132.4, 91, 23)
+    message = OcrRow("@小齐哥 这咖啡好喝吗", 762.4, 193.0, 284.5, 34.2)
+    quote_label = OcrRow("DustinQ：", 762.4, 268.6, 102.5, 23.2)
+    msgs = parse_messages(
+        [title, sender, message, quote_label],
+        1760,
+        1280,
+        "bot-test",
+        0.32,
+        is_muted=lambda row: row in (sender, quote_label),
+    )
+    assert len(msgs) == 1
+    assert msgs[0].sender == "DustinQ"
+    assert msgs[0].text == "@小齐哥 这咖啡好喝吗"
+    assert msgs[0].quote is not None
+    assert msgs[0].quote.sender == "DustinQ"
+    assert msgs[0].quote.has_image_hint is True
+    assert msgs[0].quote.label_row == quote_label
+
+
+def test_consecutive_messages_with_gray_senders_and_image_quotes():
+    rows = [
+        OcrRow("bot-test （2）", 629.6, 41.4, 163, 31),
+        OcrRow("DustinQ", 739.6, 132.4, 91, 23),
+        OcrRow("@小齐哥 这咖啡好喝吗", 762.4, 193.0, 284.5, 34.2),
+        OcrRow("DustinQ：", 762.4, 268.6, 102.5, 23.2),
+        OcrRow("DustinQ", 739.6, 330.0, 91, 23),
+        OcrRow("@小齐哥 这是啥车", 762.4, 390.0, 284.5, 34.2),
+        OcrRow("DustinQ：", 762.4, 466.0, 102.5, 23.2),
+    ]
+    muted = {rows[1], rows[3], rows[4], rows[6]}
+    msgs = parse_messages(
+        rows,
+        1760,
+        1280,
+        "bot-test",
+        0.32,
+        is_muted=lambda row: row in muted,
+    )
+    assert [(m.sender, m.text) for m in msgs] == [
+        ("DustinQ", "@小齐哥 这咖啡好喝吗"),
+        ("DustinQ", "@小齐哥 这是啥车"),
+    ]
+    assert [m.quote.has_image_hint for m in msgs] == [True, True]
+    assert [m.quote.label_row for m in msgs] == [rows[3], rows[6]]

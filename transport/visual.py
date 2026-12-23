@@ -16,9 +16,9 @@ from bridge.layout import (
     preview_is_stale,
     sidebar_preview,
 )
-from bridge.models import OcrRow
+from bridge.models import OcrRow, ParsedQuote
 from config import Config
-from transport.base import Message
+from transport.base import Message, QuotedMessage
 
 
 class VisualTransport:
@@ -38,6 +38,9 @@ class VisualTransport:
         refresh_chat: Callable[[], None] | None = None,
         switch_chat_refresh: Callable[[], None] | None = None,
         focus_chat: Callable[[], bool] | None = None,
+        quote_resolver: Any | None = None,
+        quote_row_checker: Callable[[Any], Callable[[OcrRow], bool]]
+        | None = None,
     ) -> None:
         self._capture = capture
         self._ocr = ocr
@@ -49,6 +52,8 @@ class VisualTransport:
         self._refresh_chat = refresh_chat
         self._switch_chat_refresh = switch_chat_refresh
         self._focus_chat = focus_chat
+        self._quote_resolver = quote_resolver
+        self._quote_row_checker = quote_row_checker
         self._current_group: str | None = None
         self._saw_allowed_group = False
         self._last_focus_at: float | None = None
@@ -133,10 +138,32 @@ class VisualTransport:
             self._current_group is not None
             and self._current_group != title
         )
-        messages = parse_messages(
-            rows, width, height, title, config.chat_pane_x_ratio
+        is_muted = (
+            self._quote_row_checker(image)
+            if self._quote_row_checker is not None
+            else None
         )
-        if self._refresh_chat is not None:
+        messages = parse_messages(
+            rows,
+            width,
+            height,
+            title,
+            config.chat_pane_x_ratio,
+            is_muted=is_muted,
+        )
+        has_actionable_mention = any(
+            message.direction == "in"
+            and mentions_bot(
+                message.text,
+                config.bot_nickname,
+                config.bot_nickname_aliases,
+            )
+            for message in messages
+        )
+        if (
+            self._refresh_chat is not None
+            and not has_actionable_mention
+        ):
             preview = sidebar_preview(
                 rows, title, width, height, config.chat_pane_x_ratio
             )
@@ -194,22 +221,102 @@ class VisualTransport:
         for message in self._tracker.observe(messages):
             if message.direction != "in":
                 continue
+            is_at_me = mentions_bot(
+                message.text,
+                config.bot_nickname,
+                config.bot_nickname_aliases,
+            )
+            quote = None
+            if is_at_me and message.quote is not None:
+                quote = self._resolve_quote(
+                    message.quote, image, rows
+                )
             result.append(
                 Message(
                     group=message.group,
                     sender=message.sender,
                     text=message.text,
-                    is_at_me=mentions_bot(
-                        message.text,
-                        config.bot_nickname,
-                        config.bot_nickname_aliases,
-                    ),
+                    is_at_me=is_at_me,
                     msg_ref=QuoteTarget(
                         message.sender, message.text, message.y
                     ),
+                    quote=quote,
                 )
             )
         return result
+
+    def _resolve_quote(
+        self,
+        parsed_quote: ParsedQuote,
+        image: Any,
+        rows: list[OcrRow],
+    ) -> QuotedMessage:
+        sender = parsed_quote.sender
+        try:
+            if parsed_quote.has_image_hint:
+                resolver = self._quote_resolver
+                if resolver is None:
+                    return QuotedMessage(
+                        sender=sender, kind="unknown"
+                    )
+                result = resolver.resolve_image(
+                    sender,
+                    image,
+                    rows,
+                    label_row=parsed_quote.label_row,
+                )
+                if result is not None and result.is_image:
+                    self._logger.info(
+                        "quote resolved kind=image sender=%s image=%s",
+                        sender,
+                        bool(result.data_url),
+                    )
+                    return QuotedMessage(
+                        sender=sender,
+                        image_data_url=result.data_url,
+                        kind="image",
+                    )
+                if not parsed_quote.text:
+                    self._logger.info(
+                        "quote resolved kind=unknown sender=%s",
+                        sender,
+                    )
+                    return QuotedMessage(
+                        sender=sender, kind="unknown"
+                    )
+            if parsed_quote.text:
+                text = parsed_quote.text
+                if (
+                    parsed_quote.truncated
+                    and self._quote_resolver is not None
+                ):
+                    try:
+                        text = self._quote_resolver.resolve_text(
+                            sender, text, True
+                        )
+                    except Exception:
+                        self._logger.exception(
+                            "quote text resolver failed; using snippet"
+                        )
+                        text = parsed_quote.text
+                self._logger.info(
+                    "quote resolved kind=text sender=%s chars=%d",
+                    sender,
+                    len(text),
+                )
+                return QuotedMessage(
+                    sender=sender, text=text, kind="text"
+                )
+            return QuotedMessage(sender=sender, kind="unknown")
+        except Exception:
+            self._logger.exception("quote resolution failed")
+            if parsed_quote.text:
+                return QuotedMessage(
+                    sender=sender,
+                    text=parsed_quote.text,
+                    kind="text",
+                )
+            return QuotedMessage(sender=sender, kind="unknown")
 
     def send_text(self, group: str, text: str) -> bool:
         return bool(self._sender.send_text(text))

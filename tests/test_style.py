@@ -19,6 +19,10 @@ BASE = {
     "PRIMARY_USERS": "我看你们熄",
 }
 NOW = datetime(2026, 12, 13, 21, 0)
+WINDOW = (
+    datetime(2026, 12, 7, 0, 0),
+    datetime(2026, 12, 14, 0, 0),
+)
 
 
 class RecordingLogger:
@@ -110,6 +114,10 @@ def test_distill_style_prompt_is_group_language_reference():
     assert "人设" in system
     assert "群聊样本" in user
     assert "群内语言参考" in user
+    assert "群聊近况" in system
+    assert "装修" in system
+    assert "不猜测" in system
+    assert "隐私" in system
 
 
 def test_distill_style_prompt_keeps_persona_identity():
@@ -127,15 +135,19 @@ def test_style_learner_includes_all_group_members(tmp_path):
         "g", "群友甲", "今天吃啥", ts=datetime(2026, 12, 13, 20, 0)
     )
     state.update_group("g", warmup_complete=True)
-    assert learner.run_once("g", force=True) is True
+    assert learner.run_once("g", *WINDOW, force=True) is True
     user = client.calls[0][1]["content"]
     assert "群友甲：今天吃啥" in user
 
 
 def test_style_learner_skips_when_no_messages(tmp_path):
-    learner, collector, _, client, _ = make_learner(tmp_path)
-    assert learner.run_once("g", force=True) is False
+    learner, collector, state, client, _ = make_learner(tmp_path)
+    assert learner.run_once("g", *WINDOW, force=True) is False
     assert client.calls == []
+    assert (
+        state.get_group("g")["last_style_window_start"]
+        == WINDOW[0].isoformat()
+    )
 
 
 def test_distill_style_returns_client_reply():
@@ -150,7 +162,7 @@ def test_style_learner_writes_profile_and_history(tmp_path):
         "g", "我看你们熄", "今天真不错啊", ts=datetime(2026, 12, 13, 20, 0)
     )
     state.update_group("g", warmup_complete=True)
-    assert learner.run_once("g", force=True) is True
+    assert learner.run_once("g", *WINDOW, force=True) is True
     path = (
         tmp_path
         / "style"
@@ -160,7 +172,7 @@ def test_style_learner_writes_profile_and_history(tmp_path):
     assert path.exists()
     assert "风格指南" in path.read_text(encoding="utf-8")
 
-    assert learner.run_once("g", force=True) is True
+    assert learner.run_once("g", *WINDOW, force=True) is True
     history = list(
         (tmp_path / "style" / group_key("g") / "history").glob("*.md")
     )
@@ -168,24 +180,16 @@ def test_style_learner_writes_profile_and_history(tmp_path):
 
 
 def test_style_learner_requires_warmup_without_force(tmp_path):
-    learner, collector, _, client, _ = make_learner(tmp_path)
+    learner, collector, state, client, _ = make_learner(tmp_path)
     collector.append(
         "g", "我看你们熄", "今天真不错啊", ts=datetime(2026, 12, 13, 20, 0)
     )
-    assert learner.run_once("g") is False
+    assert learner.run_once("g", *WINDOW) is False
     assert client.calls == []
-
-
-def test_style_first_refresh_after_warmup_ignores_min_messages(tmp_path):
-    learner, collector, state, client, _ = make_learner(
-        tmp_path, env={"STYLE_MIN_NEW_MESSAGES": "50"}
-    )
-    collector.append(
-        "g", "我看你们熄", "今天真不错啊", ts=datetime(2026, 12, 13, 20, 0)
-    )
+    assert "last_style_window_start" not in state.get_group("g")
     state.update_group("g", warmup_complete=True)
-    assert learner.run_once("g") is True
-    assert client.calls
+    assert learner.run_once("g", *WINDOW) is True
+    assert len(client.calls) == 1
 
 
 def test_style_learner_skips_when_not_due(tmp_path):
@@ -194,10 +198,51 @@ def test_style_learner_skips_when_not_due(tmp_path):
         "g", "我看你们熄", "今天真不错啊", ts=datetime(2026, 12, 13, 20, 0)
     )
     state.update_group(
-        "g", warmup_complete=True, last_style_ts=NOW.isoformat()
+        "g",
+        warmup_complete=True,
+        last_style_window_start=WINDOW[0].isoformat(),
     )
-    assert learner.run_once("g") is False
+    assert learner.run_once("g", *WINDOW) is False
     assert client.calls == []
+
+
+def test_style_learner_uses_only_window_records(tmp_path):
+    learner, collector, state, client, _ = make_learner(tmp_path)
+    collector.append(
+        "g", "群友甲", "old-message", ts=datetime(2026, 12, 1, 12, 0)
+    )
+    collector.append(
+        "g", "群友甲", "window-message", ts=datetime(2026, 12, 13, 20, 0)
+    )
+    state.update_group("g", warmup_complete=True)
+    assert learner.run_once("g", *WINDOW) is True
+    user = client.calls[0][1]["content"]
+    assert "window-message" in user
+    assert "old-message" not in user
+
+
+def test_style_empty_reply_keeps_old_profile_and_retries(tmp_path):
+    learner, collector, state, client, _ = make_learner(
+        tmp_path, client=FakeClient("   ")
+    )
+    collector.append(
+        "g", "群友甲", "hi", ts=datetime(2026, 12, 13, 20, 0)
+    )
+    state.update_group("g", warmup_complete=True)
+    path = tmp_path / "style" / group_key("g") / "profile.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("old-reference", encoding="utf-8")
+    assert learner.run_once("g", *WINDOW) is False
+    assert path.read_text(encoding="utf-8") == "old-reference"
+    assert "last_style_window_start" not in state.get_group("g")
+    assert learner.window_done("g", WINDOW[0]) is False
+
+
+def test_style_learner_disabled_window_done_returns_true(tmp_path):
+    learner, _, _, _, _ = make_learner(
+        tmp_path, env={"STYLE_ENABLED": "false"}
+    )
+    assert learner.window_done("g", WINDOW[0]) is True
 
 
 def test_style_learner_disabled(tmp_path):
@@ -207,5 +252,5 @@ def test_style_learner_disabled(tmp_path):
     collector.append(
         "g", "我看你们熄", "今天真不错啊", ts=datetime(2026, 12, 13, 20, 0)
     )
-    assert learner.run_once("g", force=True) is False
+    assert learner.run_once("g", *WINDOW, force=True) is False
     assert client.calls == []

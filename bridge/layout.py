@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
+from dataclasses import replace
 
-from bridge.models import Direction, OcrRow, ParsedMessage
+from bridge.models import Direction, OcrRow, ParsedMessage, ParsedQuote
 
 _WHITESPACE_RE = re.compile(r"[\s​-‍﻿]+")
 _MEMBER_COUNT_RE = re.compile(r"[（(]\s*\d+\s*[)）]\s*$")
@@ -26,11 +27,16 @@ _SYSTEM_MARKERS = (
     "移出群聊",
     "撤回了一条消息",
     "以上是打招呼的内容",
+    "回到引用位置",
+    "跳转到最新消息",
 )
 
 TITLE_HEIGHT_RATIO = 0.10
 INPUT_AREA_RATIO = 0.76
 OUTGOING_MIN_X_RATIO = 0.20
+QUOTE_TRUNCATION_CHARS = 30
+_QUOTE_LABEL_RE = re.compile(r"^\s*([^:：\n]{1,20})\s*[:：]\s*(.*)$", re.S)
+_ELLIPSIS_ENDINGS = ("…", "...", "⋯", "..")
 
 
 def normalize_text(text: str) -> str:
@@ -87,6 +93,27 @@ def has_mention_content(
     text: str, nickname: str, aliases: Sequence[str] = ()
 ) -> bool:
     return bool(normalize_text(strip_bot_mentions(text, nickname, aliases)))
+
+
+def split_quote_label(text: str) -> tuple[str, str] | None:
+    match = _QUOTE_LABEL_RE.match(text)
+    if match is None:
+        return None
+    sender = match.group(1).strip()
+    if not sender:
+        return None
+    return sender, match.group(2).strip()
+
+
+def _quote_is_truncated(text: str) -> bool:
+    compact = normalize_text(text)
+    if not compact:
+        return False
+    if compact.endswith(_ELLIPSIS_ENDINGS):
+        return True
+    if compact.endswith(".") and len(compact) >= 10:
+        return True
+    return len(compact) >= QUOTE_TRUNCATION_CHARS
 
 
 def normalize_group_name(title: str) -> str:
@@ -220,6 +247,12 @@ def preview_is_stale(
         for message in messages
         if message.text.strip()
     ]
+    for message in messages:
+        if (
+            message.quote is not None
+            and message.quote.text.strip()
+        ):
+            visible.append(normalize_text(message.quote.text))
     if not visible:
         return True
     return not any(
@@ -250,6 +283,39 @@ def _is_noise(row: OcrRow) -> bool:
     return any(marker in text for marker in _SYSTEM_MARKERS)
 
 
+def _quote_from_block(
+    block: Sequence[tuple[OcrRow, str | None]],
+    is_muted: Callable[[OcrRow], bool] | None,
+) -> ParsedQuote | None:
+    if is_muted is None:
+        return None
+    rows = tuple(row for row, _ in block)
+    if not rows or not all(is_muted(row) for row in rows):
+        return None
+    split = split_quote_label(rows[0].text)
+    if split is None:
+        return None
+    sender, first_content = split
+    lines: list[str] = []
+    if first_content:
+        lines.append(first_content)
+    for row in rows[1:]:
+        text = row.text.strip()
+        if text:
+            lines.append(text)
+    quote_text = "\n".join(lines)
+    return ParsedQuote(
+        sender=sender,
+        text=quote_text,
+        truncated=(
+            _quote_is_truncated(quote_text) if quote_text else False
+        ),
+        has_image_hint=not quote_text.strip(),
+        label_row=rows[0],
+        rows=rows,
+    )
+
+
 def parse_messages(
     rows: Sequence[OcrRow],
     image_width: float,
@@ -258,6 +324,7 @@ def parse_messages(
     chat_pane_x_ratio: float,
     title_height_ratio: float = TITLE_HEIGHT_RATIO,
     input_y_ratio: float = INPUT_AREA_RATIO,
+    is_muted: Callable[[OcrRow], bool] | None = None,
 ) -> list[ParsedMessage]:
     chat_left = image_width * chat_pane_x_ratio
     chat_width = image_width - chat_left
@@ -322,7 +389,12 @@ def parse_messages(
     blocks.append(current)
 
     messages: list[ParsedMessage] = []
-    for order, block in enumerate(blocks):
+    for block in blocks:
+        quote = _quote_from_block(block, is_muted)
+        if quote is not None:
+            if messages:
+                messages[-1] = replace(messages[-1], quote=quote)
+            continue
         first_row, sender = block[0]
         direction = _block_direction(block, chat_left, chat_width)
         text = "\n".join(row.text.strip() for row, _ in block)
@@ -330,17 +402,19 @@ def parse_messages(
             sender = ""
         elif not sender:
             sender = "群成员"
+        last_row = block[-1][0]
         messages.append(
             ParsedMessage(
                 group=group,
                 sender=sender,
                 text=text,
                 direction=direction,
-                order=order,
+                order=len(messages),
                 y=first_row.y,
                 x=first_row.x,
                 w=first_row.w,
                 h=first_row.h,
+                bottom=last_row.y + last_row.h,
             )
         )
     return messages

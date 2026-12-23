@@ -1,7 +1,7 @@
 from core.chat import ChatResult
 from core.runtime import BotRuntime
 from config import load_config
-from transport.base import Message
+from transport.base import Message, QuotedMessage
 
 BASE = {
     "DEEPSEEK_API_KEY": "sk-test",
@@ -46,9 +46,11 @@ class FakeChat:
     def __init__(self, reply="你好呀"):
         self.reply = reply
         self.calls = []
+        self.quotes = []
 
-    def handle_group_message(self, group, sender, text):
+    def handle_group_message(self, group, sender, text, quote=None):
         self.calls.append((group, sender, text))
+        self.quotes.append(quote)
         return ChatResult(reply=self.reply)
 
 
@@ -192,3 +194,40 @@ def test_runtime_quotes_only_first_chunk():
     assert len(transport.sent_quotes) == 1
     assert transport.sent_quotes[0][1] == "ref-1"
     assert len(transport.sent_text) == 1
+
+
+def test_runtime_forwards_quote_to_chat():
+    quote = QuotedMessage(sender="小齐哥", text="原文", kind="text")
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="@小齐哥 问个问题",
+        is_at_me=True,
+        msg_ref="ref-1",
+        quote=quote,
+    )
+    runtime, transport, chat = make_runtime([[message]])
+    runtime.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "问个问题")]
+    assert chat.quotes == [quote]
+
+
+def test_runtime_quote_only_mention_is_not_ignored():
+    quote = QuotedMessage(
+        sender="DustinQ",
+        image_data_url="data:image/jpeg;base64,AAA",
+        kind="image",
+    )
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="@小齐哥",
+        is_at_me=True,
+        msg_ref="ref-1",
+        quote=quote,
+    )
+    runtime, transport, chat = make_runtime([[message]])
+    runtime.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "")]
+    assert chat.quotes == [quote]
+    assert transport.sent_quotes == [("bot-test", "ref-1", "你好呀")]

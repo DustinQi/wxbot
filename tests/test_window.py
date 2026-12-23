@@ -1,6 +1,11 @@
 import pytest
 
-from bridge.window import WindowInfo, image_to_screen, select_main_window
+from bridge.window import (
+    WindowInfo,
+    image_to_screen,
+    select_main_window,
+    select_viewer_window,
+)
 
 
 def test_selects_largest_layer_zero_window():
@@ -61,3 +66,51 @@ def test_image_to_screen_retina_mapping():
 def test_image_to_screen_scales_general():
     w = WindowInfo(1, 100, 50, 200, 100)
     assert image_to_screen(w, 200, 100, 400, 200) == pytest.approx((200, 100))
+
+
+def _win(num, pid, layer, x, y, w, h, title=""):
+    return {
+        "kCGWindowNumber": num,
+        "kCGWindowOwnerPID": pid,
+        "kCGWindowLayer": layer,
+        "kCGWindowBounds": {"X": x, "Y": y, "Width": w, "Height": h},
+        "kCGWindowName": title,
+    }
+
+
+def test_select_viewer_window_picks_wechat_image_viewer_other_than_main():
+    windows = [
+        _win(1, 1, 0, 280, 130, 880, 640),
+        _win(2, 1, 0, 307, 45, 825, 757, "图片和视频"),
+        _win(3, 1, 0, 0, 0, 300, 300, "通知"),
+        _win(4, 2, 0, 0, 0, 900, 900, "图片和视频"),
+        _win(5, 1, 0, 0, 0, 900, 900, "图片和视频"),
+    ]
+    assert select_viewer_window(windows, pid=1, main_window_id=1) == WindowInfo(
+        5, 0, 0, 900, 900
+    )
+
+
+def test_select_viewer_window_returns_none_without_image_window():
+    windows = [
+        _win(1, 1, 0, 0, 0, 880, 640),
+        _win(3, 1, 0, 0, 0, 300, 300, "通知"),
+        _win(4, 1, 0, 0, 0, 600, 600, "图片和视频"),
+    ]
+    assert select_viewer_window(windows, 1, main_window_id=4) is None
+
+
+def test_select_viewer_window_rejects_existing_and_offscreen_windows():
+    onscreen = _win(2, 1, 0, 307, 45, 825, 757, "图片和视频")
+    offscreen = _win(3, 1, 0, 0, 0, 900, 900, "图片和视频")
+    offscreen["kCGWindowIsOnscreen"] = False
+    windows = [_win(1, 1, 0, 0, 0, 880, 640), onscreen, offscreen]
+    assert select_viewer_window(windows, 1, main_window_id=1) == WindowInfo(
+        2, 307, 45, 825, 757
+    )
+    assert (
+        select_viewer_window(
+            windows, 1, main_window_id=1, exclude_ids={2}
+        )
+        is None
+    )

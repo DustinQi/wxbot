@@ -46,6 +46,8 @@ class Config:
     style_min_new_messages: int
     style_corpus_max_chars: int
     learning_check_seconds: float
+    learning_weekly_day: int
+    learning_weekly_hour: int
     primary_users: tuple[str, ...]
     member_daily_limit: int
     quota_notice_enabled: bool
@@ -98,6 +100,29 @@ def _int(env: Mapping[str, str], key: str, default: int) -> int:
             raise ConfigError(f"{key} 必须是整数") from exc
     if value <= 0:
         raise ConfigError(f"{key} 必须为正数")
+    return value
+
+
+def _bounded_int(
+    env: Mapping[str, str],
+    key: str,
+    default: int,
+    *,
+    minimum: int,
+    maximum: int,
+) -> int:
+    raw = env.get(key)
+    if raw is None or not raw.strip():
+        value = default
+    else:
+        try:
+            value = int(raw.strip())
+        except ValueError as exc:
+            raise ConfigError(f"{key} 必须是整数") from exc
+    if value < minimum or value > maximum:
+        raise ConfigError(
+            f"{key} 必须在 {minimum}..{maximum} 之间"
+        )
     return value
 
 
@@ -174,7 +199,7 @@ def load_config(env: Mapping[str, str]) -> Config:
             env, "LEARNING_STORE_CHAT_LOG", True
         ),
         chat_log_dir=_str(env, "CHAT_LOG_DIR", "runtime/chat_log"),
-        learning_retention_days=_int(env, "LEARNING_RETENTION_DAYS", 180),
+        learning_retention_days=_int(env, "LEARNING_RETENTION_DAYS", 7),
         learning_max_messages=_int(env, "LEARNING_MAX_MESSAGES", 200000),
         learning_excluded_members=_list(env, "LEARNING_EXCLUDED_MEMBERS"),
         learning_warmup_days=_int(env, "LEARNING_WARMUP_DAYS", 3),
@@ -206,6 +231,12 @@ def load_config(env: Mapping[str, str]) -> Config:
         ),
         learning_check_seconds=_float(
             env, "LEARNING_CHECK_SECONDS", 300.0, minimum=1.0
+        ),
+        learning_weekly_day=_bounded_int(
+            env, "LEARNING_WEEKLY_DAY", 0, minimum=0, maximum=6
+        ),
+        learning_weekly_hour=_bounded_int(
+            env, "LEARNING_WEEKLY_HOUR", 0, minimum=0, maximum=23
         ),
         primary_users=primary_users,
         member_daily_limit=_int(env, "MEMBER_DAILY_LIMIT", 50),
