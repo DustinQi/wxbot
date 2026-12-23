@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -29,7 +30,8 @@ JUMP_SCROLL_STEP_LINES = 3
 JUMP_MAX_EXTRA_CAPTURES = 2
 COPY_MENU_WAIT_S = 0.7
 COPY_CLICK_WAIT_S = 0.3
-VIEWER_WAIT_S = 1.2
+VIEWER_POLL_INTERVAL_S = 0.25
+VIEWER_POLL_ATTEMPTS = 10
 ESCAPE_WAIT_S = 0.5
 THUMBNAIL_MIN_SIZE = 20
 IMAGE_MAX_EDGE = 1280
@@ -358,6 +360,115 @@ def merge_ocr_text(existing: str, new: str) -> str:
     return "\n".join(existing_lines)
 
 
+def _find_thumbnail_component(
+    pixels: Any,
+    region: BBox,
+    exclude: Sequence[BBox],
+    *,
+    background: tuple[int, int, int] = (250, 250, 250),
+    tolerance: int = 25,
+    min_width: int = THUMBNAIL_MIN_SIZE,
+    min_height: int = THUMBNAIL_MIN_SIZE,
+) -> BBox | None:
+    x0 = max(0, int(math.floor(region.x)))
+    y0 = max(0, int(math.floor(region.y)))
+    x1 = min(pixels.width, int(math.ceil(region.x + region.w)))
+    y1 = min(pixels.height, int(math.ceil(region.y + region.h)))
+    rw = x1 - x0
+    rh = y1 - y0
+    if rw <= 0 or rh <= 0:
+        return None
+    blocked = bytearray(rw * rh)
+    for box in exclude:
+        ex0 = max(x0, int(math.floor(box.x)))
+        ey0 = max(y0, int(math.floor(box.y)))
+        ex1 = min(x1, int(math.ceil(box.x + box.w)))
+        ey1 = min(y1, int(math.ceil(box.y + box.h)))
+        if ex1 <= ex0 or ey1 <= ey0:
+            continue
+        for yy in range(ey0 - y0, ey1 - y0):
+            start = yy * rw + (ex0 - x0)
+            end = yy * rw + (ex1 - x0)
+            blocked[start:end] = b"\x01" * (end - start)
+    rgba = pixels.rgba
+    stride = pixels.width * 4
+    fg = bytearray(rw * rh)
+    for yy in range(rh):
+        base = (y0 + yy) * stride + x0 * 4
+        row = yy * rw
+        for xx in range(rw):
+            idx = row + xx
+            if blocked[idx]:
+                continue
+            off = base + xx * 4
+            if (
+                abs(rgba[off] - background[0])
+                + abs(rgba[off + 1] - background[1])
+                + abs(rgba[off + 2] - background[2])
+                > tolerance
+            ):
+                fg[idx] = 1
+    visited = bytearray(rw * rh)
+    best: tuple[int, BBox] | None = None
+    for start in range(rw * rh):
+        if not fg[start] or visited[start]:
+            continue
+        stack = [start]
+        visited[start] = 1
+        min_x = max_x = start % rw
+        min_y = max_y = start // rw
+        count = 0
+        while stack:
+            idx = stack.pop()
+            count += 1
+            xx = idx % rw
+            yy = idx // rw
+            if xx < min_x:
+                min_x = xx
+            if xx > max_x:
+                max_x = xx
+            if yy < min_y:
+                min_y = yy
+            if yy > max_y:
+                max_y = yy
+            for neighbor in (
+                idx - 1 if xx > 0 else -1,
+                idx + 1 if xx + 1 < rw else -1,
+                idx - rw if yy > 0 else -1,
+                idx + rw if yy + 1 < rh else -1,
+            ):
+                if (
+                    neighbor >= 0
+                    and fg[neighbor]
+                    and not visited[neighbor]
+                ):
+                    visited[neighbor] = 1
+                    stack.append(neighbor)
+        box_w = max_x - min_x + 1
+        box_h = max_y - min_y + 1
+        if box_w < min_width or box_h < min_height:
+            continue
+        ratio = box_w / max(box_h, 1.0)
+        if ratio < 0.2 or ratio > 5.0:
+            continue
+        if (
+            min_x <= 0
+            or min_y <= 0
+            or max_x >= rw - 1
+            or max_y >= rh - 1
+        ):
+            continue
+        box = BBox(
+            float(x0 + min_x),
+            float(y0 + min_y),
+            float(box_w),
+            float(box_h),
+        )
+        if best is None or count > best[0]:
+            best = (count, box)
+    return best[1] if best is not None else None
+
+
 def locate_thumbnail(
     pixels: Any,
     label_row: OcrRow,
@@ -368,29 +479,36 @@ def locate_thumbnail(
 ) -> BBox | None:
     chat_left = image_width * chat_pane_x_ratio
     max_quote_width = max(0.0, 0.5 * (image_width - chat_left))
-    region_x = label_row.x + label_row.w + 2
-    region_y = label_row.y - 0.5 * label_row.h
-    region_w = max(
-        0.0, min(image_width - region_x, max_quote_width)
-    )
-    region_h = 4.0 * label_row.h
-    region = BBox(region_x, region_y, region_w, region_h)
+    regions = [
+        BBox(
+            label_row.x + label_row.w + 2,
+            label_row.y - 0.5 * label_row.h,
+            max(
+                0.0,
+                min(
+                    image_width - (label_row.x + label_row.w + 2),
+                    max_quote_width,
+                ),
+            ),
+            4.0 * label_row.h,
+        ),
+        BBox(
+            label_row.x,
+            label_row.y + label_row.h - 2,
+            max(0.0, min(image_width - label_row.x, max_quote_width)),
+            4.0 * label_row.h,
+        ),
+    ]
     exclude = [BBox(row.x, row.y, row.w, row.h) for row in rows]
-    box = find_non_background_bbox(
-        pixels,
-        region,
-        background=(250, 250, 250),
-        tolerance=25,
-        min_width=THUMBNAIL_MIN_SIZE,
-        min_height=THUMBNAIL_MIN_SIZE,
-        exclude=exclude,
-    )
-    if box is None:
-        return None
-    ratio = box.w / max(box.h, 1.0)
-    if ratio < 0.2 or ratio > 5.0:
-        return None
-    return box
+    for region in regions:
+        if region.w <= 0 or region.h <= 0:
+            continue
+        box = _find_thumbnail_component(
+            pixels, region, exclude
+        )
+        if box is not None:
+            return box
+    return None
 
 
 class QuoteResolver:
@@ -745,11 +863,23 @@ class QuoteResolver:
             )
             deps.click(sx, sy)
             clicked = True
-            deps.sleep(VIEWER_WAIT_S)
-            viewer = deps.find_viewer_window(window, set(existing_ids))
-            if viewer is None or viewer.window_id in existing_ids:
+            viewer: WindowInfo | None = None
+            for _ in range(VIEWER_POLL_ATTEMPTS):
+                deps.sleep(VIEWER_POLL_INTERVAL_S)
+                candidate = deps.find_viewer_window(
+                    window, set(existing_ids)
+                )
+                if (
+                    candidate is not None
+                    and candidate.window_id not in existing_ids
+                ):
+                    viewer = candidate
+                    break
+            if viewer is None:
                 self._warn(
-                    "image viewer window not newly opened"
+                    "image viewer window not newly opened "
+                    f"thumb=({thumb.x:.0f},{thumb.y:.0f},"
+                    f"{thumb.w:.0f},{thumb.h:.0f})"
                 )
                 return ImageQuoteResult(True, None)
             viewer_id = viewer.window_id

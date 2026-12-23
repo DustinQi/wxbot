@@ -9,6 +9,80 @@
   设计 `docs/superpowers/specs/2026-12-23-wxbot-weekly-learning-design.md`，计划
   `docs/superpowers/plans/2026-12-23-wxbot-weekly-learning.md`。
 
+## 最新更新（2026-12-23 19:42：修复回复发送失败/引用确认/长文本输入框与引用图片 viewer 检测）
+
+- 现象：19:32 DustinQ `@小齐哥 波哥你不认识？` 生成 103 字回复后发送失败；草稿留在输入框
+  （含残留引用预览），向上撑开的输入框越过 `INPUT_AREA_RATIO=0.76` 被误读为新消息；随后
+  sidebar 长预览带省略号让 `preview_is_stale` 一直判 stale，每 30s 切换聊天刷新直到 19:38
+  恢复；期间 guest_health 一度报 group DustinQ，19:34 后恢复家庭群。
+- 根因/修复：
+  1. `bridge/layout.py` 新增 `sender_matches()`（OCR 容错：normalize 后相等/包含或长度≥3 时
+     `SequenceMatcher` 相似度 ≥0.8）；`bridge/actions.py` 的 `_sender_matches` 与引用块确认
+     （`split_quote_label` 取预览发送者）改用它，修复 `DustinQ`/`DustinO` 这类 OCR 差异导致
+     `quote block not confirmed`。
+  2. `bridge/actions.py` 发送校验 `_has_outgoing_text` / `_input_has_text` 改为按
+     `OUTGOING_MIN_X_RATIO` 左边界区分左右气泡（不再依赖 `row.x+row.w/2` 与固定
+     `INPUT_AREA_RATIO`），修复长消息右对齐气泡/向上撑开的输入草稿误判；发送按钮 OCR 最多
+     重试 3 次（间隔 0.2s），仍找不到则清空草稿并 warning（`send button not found; cleared draft`）。
+  3. `bridge/layout.py` `preview_is_stale` 支持 sidebar 省略号截断预览：用省略号前片段
+     （≥2 字）与消息文本互相包含匹配，修复长消息触发永久 stale 刷新循环。
+  4. `bridge/window.py` `select_viewer_window` 要求 `kCGWindowIsOnscreen is True`；
+     `list_wechat_window_ids` 只返回 onscreen id（新增纯函数 `select_onscreen_window_ids`），
+     避免隐藏/旧 viewer 窗口 id 被当作已存在而拒绝；`bridge/quotes.py` 点击缩略图后改为
+     每 0.25s 轮询 viewer 窗口最多 10 次（共 2.5s，替代固定 1.2s），`locate_thumbnail` 增加
+     label 下方区域回退，viewer 失败 warning 带 thumb 坐标。
+- 补发：19:38 已把输入框草稿（112 字，含 `@DustinQ ` 前缀和引用预览）补发到群；随后聊天
+  刷新，机器人又对原 @ 自动回复了一条（群里共两条回复）。
+- 手工画像：家庭群成员 `L`（周立/波哥/L总）已手写进 guest
+  `runtime/profiles/今年一起发大财-d81742.json`（`summary_manual: true`，7 条 `source=manual`
+  事实：信息源极广/工作是个谜、邻居群有威望、平易近人开得起玩笑、有未结婚女友戏称女大）。
+- 测试/部署：宿主与 guest `./venv/bin/pytest -q` → **322 passed, 2 skipped**；代码已同步
+  guest，19:41 重启 PID **25870**，`guest_health.py` `ok=true group=今年一起发大财`。
+- 19:50 用户复测引用图片仍失败（日志 `image viewer window not newly opened thumb=(950,562,599,123)`），
+  并抓到实机截图确认根因：`locate_thumbnail` 之前用整个搜索区域的非背景 bbox，区域一旦
+  与相邻聊天气泡背景（出站绿色 157,242,159 / 入站灰色 238,238,240）重叠，就会把整块
+  区域当成缩略图（599×123），点击落空。已改为 `_find_thumbnail_component` 连通域分析
+  （屏蔽 OCR 文本行、要求候选组件不贴区域四边、按面积取最大合法组件，过滤 0.2–5 长宽比）；
+  用实机截图验证返回真实缩略图 `BBox(984, 248, 36, 80)`。同时发现 19:42/19:49 日志
+  `send chunk ok=False` 但消息实际已发出（`_send_prepared` 第二次点击后 verify=false 且
+  input 已清空仍返回 False 的假阴性），已改为清除即视为成功。
+- 测试/部署：宿主与 guest `./venv/bin/pytest -q` → **324 passed, 2 skipped**；guest 已重启
+  PID **25949**，`guest_health.py` `ok=true group=今年一起发大财`。
+- 待用户复测：群里重新引用图片 @ 机器人验证识图（连通域缩略图定位 + viewer 轮询/隐藏窗口）。
+- 另：19:52–19:53 日志仍有 `chat pane still stale (1e); switching chats`（sidebar OCR 把预览读成
+  2 字符 `1e`），属 stale 预览误报，尚未处理。
+
+## 进行中 / 下一步（2026-12-23 晚）：注入内容严格字数封顶（模型压缩）
+
+- 状态：**设计 + 计划已完成，尚未开始实现代码**（用户暂停，要先排查一个问题；实现
+  方式上次为 Native，本次未最终确认，默认按 Native）。
+- 需求：自动生成并注入提示词的文本严格字数封顶，**不要代码硬截断**，超限时调模型总结
+  压缩到上限内；压缩失败（2 次仍超限/空回复/异常）不写文件、不合并、不推进窗口，
+  下个 tick 重试。
+- 已确认上限/配置（默认值，可配）：群聊参考 `profile.md` `STYLE_PROFILE_MAX_CHARS=1200`；
+  成员 `summary` `PROFILE_SUMMARY_MAX_CHARS=200`；名册独立短摘要 `roster_brief`
+  `PROFILE_ROSTER_BRIEF_MAX_CHARS=30`；单条 fact `PROFILE_FACT_MAX_CHARS=30`。
+- 设计要点：新建 `core/limits.py`（`fit_text_with_model` / `rewrite_text_with_model`，
+  未超限不调模型，最多 2 次压缩，提示含当前字数与上限）；`core/style.py` 新增
+  `STYLE_COMPRESS_SYSTEM` + `ensure_style_reference`，`StyleLearner` 和
+  `tools/build_style.py` 写入前严格封顶；`core/learning.py` 的 `ProfileLearner` 在每块
+  `_extract` 后、merge 前压缩超限 summary/roster_brief/fact，缺失 `roster_brief` 且
+  summary 非空时经模型改写生成（≤30 字），抽取 prompt 动态带三个上限；`core/profiles.py`
+  存取 `roster_brief`（受 `summary_manual` 保护，`load` 丢弃非字符串）；`core/roster.py`
+  `render_roster(..., max_brief_chars=30)` 优先 `roster_brief`，否则回退 `len(summary)<=30`
+  的 summary，否则只显示昵称（不切片）；`app.py` 传 `max_brief_chars`。不改
+  `PromptBuilder` 3000 总上限/裁剪顺序与既有 `PROFILE_MAX_FACTS=50`/`PROFILE_MAX_CHARS=2000`。
+- 文档（未提交，`git status` 仅这两个 ?? 文件）：设计
+  `docs/superpowers/specs/2026-12-23-wxbot-injected-content-limits-design.md`；计划
+  `docs/superpowers/plans/2026-12-23-wxbot-injected-content-limits.md`（6 个任务：配置 →
+  `core/limits.py` → 群聊参考封顶 → `roster_brief` 存储/名册渲染 → `ProfileLearner`
+  封顶 → 文档/guest 部署验证）。
+- 下一步：1) 实现计划 Task 1-5（TDD）；2) Task 6 宿主/guest 测试、同步 guest、重启
+  bot、健康检查（当前 guest PID 25672，群「今年一起发大财」）、可选离线验证
+  `ensure_style_reference` 压缩；3) 更新进度文档与 memory。
+- 基线：最新提交 `515b753`（引用/识图 + 每周学习已由用户手动提交）；宿主
+  `./venv/bin/pytest -q` → 312 passed, 2 skipped；工作区当前无代码改动。
+
 ## 最新更新（2026-12-23 18:35：每周学习 + 7 天日志保留上线）
 
 - 需求（用户 2026-12-23 调整）：聊天日志保留 7 天；每周学习一次，学习前 7 天聊天记录；

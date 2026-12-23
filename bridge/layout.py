@@ -4,6 +4,7 @@ import re
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from difflib import SequenceMatcher
 
 from bridge.models import Direction, OcrRow, ParsedMessage, ParsedQuote
 
@@ -52,6 +53,18 @@ def normalize_sender(text: str) -> str:
     }:
         normalized = normalized[:-1]
     return normalized
+
+
+def sender_matches(expected: str, observed: str) -> bool:
+    left = normalize_sender(expected)
+    right = normalize_sender(observed)
+    if not left or not right:
+        return False
+    if left == right or left in right or right in left:
+        return True
+    if min(len(left), len(right)) < 3:
+        return False
+    return SequenceMatcher(None, left, right).ratio() >= 0.8
 
 
 def mentions_bot(
@@ -242,6 +255,14 @@ def preview_is_stale(
         or content.startswith("［")
     ):
         return False
+    probes = [content]
+    parts = [
+        part
+        for part in re.split(r"…|⋯|\.{2,}", content)
+        if part
+    ]
+    if len(parts) > 1 and len(parts[0]) >= 2:
+        probes.append(parts[0])
     visible = [
         normalize_text(message.text)
         for message in messages
@@ -256,7 +277,9 @@ def preview_is_stale(
     if not visible:
         return True
     return not any(
-        content in text or text in content for text in visible
+        probe in text or text in probe
+        for probe in probes
+        for text in visible
     )
 
 

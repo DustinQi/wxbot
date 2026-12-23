@@ -62,7 +62,7 @@ def select_viewer_window(
             continue
         if window.get("kCGWindowLayer") != 0:
             continue
-        if window.get("kCGWindowIsOnscreen") is False:
+        if not window.get("kCGWindowIsOnscreen"):
             continue
         number = int(window.get("kCGWindowNumber", 0))
         if main_window_id and number == main_window_id:
@@ -93,6 +93,17 @@ def select_viewer_window(
     return best
 
 
+def select_onscreen_window_ids(
+    windows: Sequence[Mapping[str, Any]], pid: int
+) -> set[int]:
+    return {
+        int(window.get("kCGWindowNumber", 0))
+        for window in windows
+        if window.get("kCGWindowOwnerPID") == pid
+        and window.get("kCGWindowIsOnscreen") is True
+    }
+
+
 def list_wechat_window_ids(
     bundle_id: str = WECHAT_BUNDLE_ID,
 ) -> set[int]:
@@ -112,11 +123,7 @@ def list_wechat_window_ids(
     windows = CGWindowListCopyWindowInfo(
         kCGWindowListOptionAll, kCGNullWindowID
     ) or []
-    return {
-        int(window.get("kCGWindowNumber", 0))
-        for window in windows
-        if window.get("kCGWindowOwnerPID") == pid
-    }
+    return select_onscreen_window_ids(windows, pid)
 
 
 def find_viewer_window(

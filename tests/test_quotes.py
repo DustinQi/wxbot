@@ -377,6 +377,44 @@ def test_resolve_image_closes_and_degrades_when_viewer_missing():
     assert rec.escapes == 1
 
 
+def test_resolve_image_polls_for_delayed_viewer_window():
+    label = OcrRow("DustinQ：", 380, 340, 60, 20)
+    main_pixels = _paint(
+        _pixel_buffer(880, 640), BBox(450, 335, 30, 45), (20, 120, 200)
+    )
+    main_image = FakeImage(
+        [OcrRow("bot-test （2）", 300, 20, 100, 20), label],
+        size=(880, 640),
+        pixels=main_pixels,
+    )
+    viewer_image = FakeImage(
+        [], size=(400, 300), pixels=_pixel_buffer(400, 300, fill=(255, 255, 255))
+    )
+    viewer_window = WindowInfo(2, 300, 100, 800, 600)
+    calls = []
+
+    def find_viewer(window, exclude_ids):
+        calls.append(set(exclude_ids))
+        return None if len(calls) < 3 else viewer_window
+
+    resolver, rec = make_deps(
+        [main_image, viewer_image],
+        [],
+        image_pixels=lambda image: image.pixels,
+        is_muted=lambda pixels, row: row == label,
+        find_viewer_window=find_viewer,
+        encode_image_data_url=lambda image, **kwargs: "data:image/jpeg;base64,DELAYED",
+    )
+    result = resolver.resolve_image(
+        "DustinQ", main_image, main_image.rows
+    )
+    assert result == ImageQuoteResult(
+        True, "data:image/jpeg;base64,DELAYED"
+    )
+    assert len(calls) == 3
+    assert rec.escapes == 1
+
+
 def test_resolve_image_closes_on_viewer_capture_failure():
     label = OcrRow("DustinQ：", 380, 340, 60, 20)
     main_pixels = _paint(
@@ -499,6 +537,29 @@ def test_resolve_image_presses_escape_again_when_viewer_persists():
     )
     assert result.is_image
     assert rec.escapes == 2
+
+
+def test_locate_thumbnail_finds_region_below_label():
+    label = OcrRow("DustinQ：", 380, 340, 60, 20)
+    rows = [OcrRow("bot-test （2）", 300, 20, 100, 20), label]
+    pixels = _paint(
+        _pixel_buffer(880, 640), BBox(390, 370, 30, 45), (20, 120, 200)
+    )
+    assert locate_thumbnail(pixels, label, 880, 640, rows, 0.32) == BBox(
+        390, 370, 30, 45
+    )
+
+
+def test_locate_thumbnail_ignores_bubble_background_in_region():
+    label = OcrRow("DustinQ：", 380, 340, 60, 20)
+    rows = [OcrRow("bot-test （2）", 300, 20, 100, 20), label]
+    pixels = _paint(
+        _pixel_buffer(880, 640), BBox(442, 330, 150, 80), (157, 242, 159)
+    )
+    pixels = _paint(pixels, BBox(620, 345, 30, 45), (20, 120, 200))
+    assert locate_thumbnail(pixels, label, 880, 640, rows, 0.32) == BBox(
+        620, 345, 30, 45
+    )
 
 
 def test_locate_thumbnail_ignores_far_right_edge_artifacts():

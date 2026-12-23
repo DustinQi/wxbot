@@ -236,6 +236,23 @@ def test_input_click_point_uses_relative_position():
     )
 
 
+LONG_TEXT = "长消息测试回复内容"
+LONG_OUT = OcrRow(LONG_TEXT, 861, 219, 600, 38)
+EXPANDED_DRAFT = OcrRow(LONG_TEXT, 641, 901, 1069, 42)
+
+
+def test_verify_sent_accepts_wide_outgoing_row_and_detects_expanded_draft():
+    assert verify_sent(
+        [LONG_OUT, PLACEHOLDER], LONG_TEXT, 1760, 1280, 0.32
+    )
+    assert not verify_sent(
+        [LONG_OUT, EXPANDED_DRAFT], LONG_TEXT, 1760, 1280, 0.32
+    )
+    assert not verify_sent(
+        [EXPANDED_DRAFT], LONG_TEXT, 1760, 1280, 0.32
+    )
+
+
 def test_verify_sent_true_for_outgoing_bubble_and_cleared_input():
     assert verify_sent(
         [OUT, PLACEHOLDER], "spike 测试回复", 1760, 1280, 0.34
@@ -264,8 +281,29 @@ def test_sender_happy_path():
     assert deps.clear_calls == 1
 
 
+def test_sender_retries_send_button_lookup_when_ocr_misses():
+    deps = FakeDeps([[PLACEHOLDER], [SEND], [OUT, PLACEHOLDER]])
+    assert Sender(deps).send_text("spike 测试回复") is True
+    assert len(deps.clicks) == 2
+    assert deps.paste_calls == ["spike 测试回复"]
+
+
+def test_sender_clears_draft_when_send_button_missing():
+    deps = FakeDeps([[PLACEHOLDER], [PLACEHOLDER], [PLACEHOLDER]])
+    assert Sender(deps).send_text("spike 测试回复") is False
+    assert deps.paste_calls == ["spike 测试回复"]
+    assert deps.clear_calls == 2
+
+
 def test_sender_retries_once_when_text_still_in_input():
     deps = FakeDeps([[SEND], [INPUT], [OUT, PLACEHOLDER]])
+    assert Sender(deps).send_text("spike 测试回复") is True
+    assert len(deps.clicks) == 3
+    assert deps.clear_calls == 1
+
+
+def test_sender_treats_cleared_input_on_second_attempt_as_sent():
+    deps = FakeDeps([[SEND], [INPUT], [PLACEHOLDER]])
     assert Sender(deps).send_text("spike 测试回复") is True
     assert len(deps.clicks) == 3
     assert deps.clear_calls == 1
@@ -317,6 +355,27 @@ def test_sender_native_quote_happy_path():
     assert deps.paste_calls == ["回复"]
     assert len(deps.clicks) == 3
     assert deps.events.index("clear") < deps.events.index("right_click")
+
+
+def test_sender_quote_confirmation_tolerates_ocr_sender_typo():
+    sender = OcrRow("DustinO", 739, 190, 92, 24)
+    target = OcrRow("@小齐哥 测试", 764, 242, 240, 40)
+    menu = [target, OcrRow("引用", 1007, 840, 58, 33)]
+    quote_input = [
+        OcrRow("DustinO：@小齐哥 测试", 600, 1100, 300, 30),
+        OcrRow("回复", 640, 1019, 100, 30),
+    ]
+    send = [OcrRow("发送", 1639, 1195, 51, 28)]
+    out = [OcrRow("回复", 1414, 819, 171, 33), PLACEHOLDER]
+    deps = FakeDeps([[sender, target], menu, quote_input, send, out])
+    assert (
+        Sender(deps).send_text(
+            "回复", QuoteTarget("DustinQ", "@小齐哥 测试", 250)
+        )
+        is True
+    )
+    assert deps.escapes == 0
+    assert deps.paste_calls == ["回复"]
 
 
 def test_sender_quote_uses_full_screen_capture_for_menu():

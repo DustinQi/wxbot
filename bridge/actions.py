@@ -7,12 +7,18 @@ from typing import Any
 
 from bridge.layout import (
     INPUT_AREA_RATIO,
+    OUTGOING_MIN_X_RATIO,
     TITLE_HEIGHT_RATIO,
     normalize_sender,
     normalize_text,
+    sender_matches,
+    split_quote_label,
 )
 from bridge.models import OcrRow
 from bridge.window import WindowInfo, image_to_screen
+
+SEND_BUTTON_ATTEMPTS = 3
+SEND_BUTTON_RETRY_SLEEP_S = 0.2
 
 
 @dataclass
@@ -85,7 +91,7 @@ def _sender_matches(
             continue
         if abs(row.x - candidate.x) > 60:
             continue
-        if normalize_sender(row.text) == target:
+        if sender_matches(sender, row.text):
             return True
     return False
 
@@ -197,9 +203,9 @@ def _has_outgoing_text(
         return False
     chat_left = image_width * chat_pane_x_ratio
     chat_width = image_width - chat_left
-    threshold = chat_left + 0.55 * chat_width
+    threshold = chat_left + OUTGOING_MIN_X_RATIO * chat_width
     for row in rows:
-        if row.x + row.w / 2 <= threshold:
+        if row.x < threshold:
             continue
         if prefix in normalize_text(row.text):
             return True
@@ -218,12 +224,9 @@ def _input_has_text(
         return False
     chat_left = image_width * chat_pane_x_ratio
     chat_width = image_width - chat_left
-    threshold = chat_left + 0.55 * chat_width
-    input_top = image_height * INPUT_AREA_RATIO
+    threshold = chat_left + OUTGOING_MIN_X_RATIO * chat_width
     for row in rows:
-        if row.y < input_top:
-            continue
-        if row.x + row.w / 2 > threshold:
+        if row.x >= threshold:
             continue
         if prefix in normalize_text(row.text):
             return True
@@ -317,17 +320,21 @@ class Sender:
         quote_width, quote_height = deps.image_size(quote_image)
         first_line = normalize_text(quote.text.split("\n")[0])
         sender_key = normalize_sender(quote.sender)
-        quoted = any(
-            row.y > quote_height * INPUT_AREA_RATIO
-            and first_line
-            and first_line in normalize_text(row.text)
-            and (
-                not sender_key
-                or sender_key == "群成员"
-                or sender_key in normalize_sender(row.text)
-            )
-            for row in quote_rows
-        )
+        quoted = False
+        for row in quote_rows:
+            if row.y <= quote_height * INPUT_AREA_RATIO:
+                continue
+            normalized_row = normalize_text(row.text)
+            if not first_line or first_line not in normalized_row:
+                continue
+            if not sender_key or sender_key == "群成员":
+                quoted = True
+                break
+            split = split_quote_label(row.text)
+            observed_sender = split[0] if split else row.text
+            if sender_matches(quote.sender, observed_sender):
+                quoted = True
+                break
         if not quoted:
             deps.press_escape()
             deps.sleep(0.3)
@@ -346,16 +353,25 @@ class Sender:
         deps.paste(text)
         deps.sleep(0.2)
 
-        image = deps.capture_region(window)
-        rows = deps.ocr(image)
-        width, height = deps.image_size(image)
-        chat_left = width * deps.chat_pane_x_ratio
-        button = find_send_button(
-            rows,
-            input_top=height * INPUT_AREA_RATIO,
-            min_x=chat_left + 0.55 * (width - chat_left),
-        )
+        button = None
+        width = height = 0
+        for attempt in range(SEND_BUTTON_ATTEMPTS):
+            image = deps.capture_region(window)
+            rows = deps.ocr(image)
+            width, height = deps.image_size(image)
+            chat_left = width * deps.chat_pane_x_ratio
+            button = find_send_button(
+                rows,
+                input_top=height * INPUT_AREA_RATIO,
+                min_x=chat_left + 0.55 * (width - chat_left),
+            )
+            if button is not None:
+                break
+            if attempt + 1 < SEND_BUTTON_ATTEMPTS:
+                deps.sleep(SEND_BUTTON_RETRY_SLEEP_S)
         if button is None:
+            deps.clear_input()
+            self._warn("send button not found; cleared draft")
             return False
 
         send_x, send_y = send_button_click_point(window, button, width, height)
@@ -383,10 +399,11 @@ class Sender:
             rows, text, width, height, deps.chat_pane_x_ratio
         ):
             return True
-        if _input_has_text(
+        if not _input_has_text(
             rows, text, width, height, deps.chat_pane_x_ratio
         ):
-            deps.clear_input()
+            return True
+        deps.clear_input()
         return False
 
     def send_text(

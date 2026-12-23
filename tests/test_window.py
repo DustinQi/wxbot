@@ -4,6 +4,7 @@ from bridge.window import (
     WindowInfo,
     image_to_screen,
     select_main_window,
+    select_onscreen_window_ids,
     select_viewer_window,
 )
 
@@ -75,6 +76,7 @@ def _win(num, pid, layer, x, y, w, h, title=""):
         "kCGWindowLayer": layer,
         "kCGWindowBounds": {"X": x, "Y": y, "Width": w, "Height": h},
         "kCGWindowName": title,
+        "kCGWindowIsOnscreen": True,
     }
 
 
@@ -114,3 +116,20 @@ def test_select_viewer_window_rejects_existing_and_offscreen_windows():
         )
         is None
     )
+
+
+def test_select_viewer_window_skips_missing_onscreen_flag():
+    hidden = _win(3, 1, 0, 0, 0, 900, 900, "图片和视频")
+    hidden.pop("kCGWindowIsOnscreen", None)
+    windows = [_win(1, 1, 0, 0, 0, 880, 640), hidden]
+    assert select_viewer_window(windows, 1, main_window_id=1) is None
+
+
+def test_select_onscreen_window_ids_filters_visible_wechat_windows():
+    visible = _win(1, 1, 0, 0, 0, 880, 640)
+    hidden = _win(2, 1, 0, 0, 0, 880, 640)
+    hidden["kCGWindowIsOnscreen"] = False
+    missing = _win(3, 1, 0, 0, 0, 880, 640)
+    missing.pop("kCGWindowIsOnscreen", None)
+    other = _win(4, 2, 0, 0, 0, 880, 640)
+    assert select_onscreen_window_ids([visible, hidden, missing, other], 1) == {1}

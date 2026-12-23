@@ -8,6 +8,7 @@ from bridge.layout import (
     parse_group_title,
     parse_messages,
     preview_is_stale,
+    sender_matches,
     sidebar_preview,
     split_quote_label,
     strip_bot_mentions,
@@ -191,6 +192,30 @@ def test_sidebar_preview_extracts_latest_preview():
     assert sidebar_preview(rows, "bot-test", 1760, 1280, 0.32) == (
         "@小齐哥 合肥明天"
     )
+
+
+def test_sender_matches_tolerates_ocr_typos():
+    assert sender_matches("DustinQ", "DustinO")
+    assert sender_matches("DustinQ", "DustinQ：")
+    assert sender_matches("艾拉拉拉拉拉念", "艾拉拉拉拉拉令")
+    assert not sender_matches("DustinQ", "completely")
+    assert not sender_matches("L", "I")
+
+
+def test_preview_is_stale_matches_truncated_sidebar_preview():
+    messages = [
+        ParsedMessage(
+            "bot-test",
+            "邪恶鲨鱼棍",
+            "您好，您家嘉悦云上的物业费还有2个月没有付，您看您\n"
+            "什么时间方便付一付。谢谢您！龙",
+            "in",
+            0,
+            758,
+        )
+    ]
+    assert not preview_is_stale("您好，您家嘉…公", messages)
+    assert preview_is_stale("完全不相干的预览", messages)
 
 
 def test_preview_is_stale_compares_recent_messages():
