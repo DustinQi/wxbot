@@ -28,10 +28,18 @@ JUMP_WAIT_S = 0.8
 JUMP_RETURN_WAIT_S = 0.3
 JUMP_SCROLL_STEP_LINES = 3
 JUMP_MAX_EXTRA_CAPTURES = 2
+RETURN_BUTTON_MAX_WIDTH = 200.0
 COPY_MENU_WAIT_S = 0.7
 COPY_CLICK_WAIT_S = 0.3
 VIEWER_POLL_INTERVAL_S = 0.25
 VIEWER_POLL_ATTEMPTS = 10
+VIEWER_RENDER_POLL_INTERVAL_S = 0.25
+VIEWER_RENDER_POLL_ATTEMPTS = 16
+VIEWER_MIN_OPAQUE_RATIO = 0.5
+VIEWER_CONTENT_TOP_RATIO = 0.12
+VIEWER_CONTENT_BACKGROUND = (255, 255, 255)
+VIEWER_CONTENT_TOLERANCE = 18
+VIEWER_CONTENT_MIN_SIZE = 40
 ESCAPE_WAIT_S = 0.5
 THUMBNAIL_MIN_SIZE = 20
 IMAGE_MAX_EDGE = 1280
@@ -138,9 +146,22 @@ def find_locate_menu_item(rows: Sequence[OcrRow]) -> OcrRow | None:
 def find_return_button(
     rows: Sequence[OcrRow], label: str
 ) -> OcrRow | None:
+    target = normalize_text(label)
     for row in rows:
-        if label in normalize_text(row.text):
+        normalized = normalize_text(row.text)
+        if target not in normalized:
+            continue
+        if len(normalized) <= len(target) + 1:
             return row
+        width = min(row.w, RETURN_BUTTON_MAX_WIDTH)
+        return OcrRow(
+            row.text,
+            row.x + row.w - width,
+            row.y,
+            width,
+            row.h,
+            row.confidence,
+        )
     return None
 
 
@@ -806,6 +827,49 @@ class QuoteResolver:
             if deps.logger is not None:
                 deps.logger.exception("failed to restore chat bottom")
 
+    def _viewer_content(self, image: Any) -> BBox | None:
+        deps = self._deps
+        pixels = deps.image_pixels(image)
+        width, height = deps.image_size(image)
+        alpha = pixels.rgba[3::4]
+        if not alpha:
+            return None
+        opaque = alpha.count(255)
+        if opaque < len(alpha) * VIEWER_MIN_OPAQUE_RATIO:
+            return None
+        region = BBox(
+            0.0,
+            height * VIEWER_CONTENT_TOP_RATIO,
+            width,
+            height * (1.0 - VIEWER_CONTENT_TOP_RATIO),
+        )
+        return find_non_background_bbox(
+            pixels,
+            region,
+            background=VIEWER_CONTENT_BACKGROUND,
+            tolerance=VIEWER_CONTENT_TOLERANCE,
+            min_width=VIEWER_CONTENT_MIN_SIZE,
+            min_height=VIEWER_CONTENT_MIN_SIZE,
+        )
+
+    def _wait_for_rendered_viewer(
+        self, viewer: WindowInfo
+    ) -> tuple[Any, BBox | None]:
+        deps = self._deps
+        for attempt in range(VIEWER_RENDER_POLL_ATTEMPTS):
+            image = deps.capture_window(viewer)
+            if image is None:
+                return None, None
+            content = self._viewer_content(image)
+            if content is not None:
+                return image, content
+            if attempt + 1 < VIEWER_RENDER_POLL_ATTEMPTS:
+                deps.sleep(VIEWER_RENDER_POLL_INTERVAL_S)
+        self._warn(
+            "image viewer content not rendered; treating as failed"
+        )
+        return None, None
+
     def resolve_image(
         self,
         sender: str,
@@ -883,30 +947,18 @@ class QuoteResolver:
                 )
                 return ImageQuoteResult(True, None)
             viewer_id = viewer.window_id
-            viewer_image = deps.capture_window(viewer)
-            if viewer_image is None:
-                return ImageQuoteResult(True, None)
-            v_pixels = deps.image_pixels(viewer_image)
-            vw, vh = deps.image_size(viewer_image)
-            region = BBox(0.0, vh * 0.12, vw, vh * 0.88)
-            content = find_non_background_bbox(
-                v_pixels,
-                region,
-                background=(255, 255, 255),
-                tolerance=18,
-                min_width=40,
-                min_height=40,
+            viewer_image, content = self._wait_for_rendered_viewer(
+                viewer
             )
-            if content is not None:
-                cropped = deps.crop_image(
-                    viewer_image,
-                    content.x,
-                    content.y,
-                    content.w,
-                    content.h,
-                )
-            else:
-                cropped = viewer_image
+            if viewer_image is None or content is None:
+                return ImageQuoteResult(True, None)
+            cropped = deps.crop_image(
+                viewer_image,
+                content.x,
+                content.y,
+                content.w,
+                content.h,
+            )
             data_url = deps.encode_image_data_url(
                 cropped,
                 max_edge=IMAGE_MAX_EDGE,

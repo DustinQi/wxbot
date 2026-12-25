@@ -28,6 +28,11 @@ class MessageTracker:
             self._seen.append(key_of(message))
         self._initialized = True
 
+    def is_seen(self, message: ParsedMessage) -> bool:
+        if not self._initialized:
+            return False
+        return key_of(message) in self._seen
+
     @staticmethod
     def _overlap(
         previous_keys: Sequence[MessageKey],

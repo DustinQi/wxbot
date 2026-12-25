@@ -8,20 +8,26 @@ class FakeDeepSeek:
     def __init__(self, reply):
         self.reply_text = reply
         self.last_messages = None
+        self.last_tool_context = None
+        self.last_allowed_tools = None
         self.calls = 0
 
-    def reply(self, messages):
+    def reply(self, messages, tool_context=None, allowed_tools=None):
         self.calls += 1
         self.last_messages = messages
+        self.last_tool_context = tool_context
+        self.last_allowed_tools = allowed_tools
         return self.reply_text
 
 
 class FailingDeepSeek:
     def __init__(self):
         self.last_messages = None
+        self.last_tool_context = None
 
-    def reply(self, messages):
+    def reply(self, messages, tool_context=None):
         self.last_messages = messages
+        self.last_tool_context = tool_context
         raise DeepSeekError("boom")
 
 
@@ -67,7 +73,11 @@ def test_fallback_system_prompt_uses_new_persona():
     assert "真实群成员" in FALLBACK_SYSTEM or "诗人" in FALLBACK_SYSTEM
     assert "机器人" in FALLBACK_SYSTEM
     assert "AI 助手" not in FALLBACK_SYSTEM
-    assert "外貌、家人、隐私" in FALLBACK_SYSTEM
+    assert "亲密朋友" in FALLBACK_SYSTEM
+    assert "针对性侮辱" in FALLBACK_SYSTEM
+    assert "踢出群" in FALLBACK_SYSTEM
+    assert "低声下气" in FALLBACK_SYSTEM
+    assert "恳求" in FALLBACK_SYSTEM
     assert "不编造" in FALLBACK_SYSTEM
     assert "不泄露" in FALLBACK_SYSTEM
 
@@ -183,6 +193,13 @@ def test_chat_quoted_image_attaches_multimodal_only_current_turn():
     assert fake.last_messages[-1]["content"] == "[Alice] 继续"
 
 
+def test_chat_passes_group_and_sender_as_tool_context():
+    fake = FakeDeepSeek("ok")
+    svc = ChatService(fake, GroupMemory(2, 30), "sys")
+    svc.handle_group_message("g1", "Alice", "总结一下今天聊天")
+    assert fake.last_tool_context == {"group": "g1", "sender": "Alice"}
+
+
 def test_chat_quote_markers_for_failed_image_and_unknown():
     fake = FakeDeepSeek("ok")
     mem = GroupMemory(2, 30)
@@ -227,3 +244,47 @@ def test_chat_multimodal_failure_returns_notice_without_retry():
     result = svc.handle_group_message("g1", "Alice", "看图", quote=quote)
     assert result.reply == "小齐哥暂时走神了，稍后再聊"
     assert result.error is not None
+
+
+def test_chat_gate_disables_web_search_for_chat():
+    fake = FakeDeepSeek("行")
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        web_search_gate=lambda text, quote_text: False,
+    )
+    svc.handle_group_message("g1", "Alice", "写首诗")
+    assert fake.last_allowed_tools == {"get_weather", "get_chat_history"}
+
+
+def test_chat_gate_keeps_all_tools_when_search_needed():
+    fake = FakeDeepSeek("搜到了")
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        web_search_gate=lambda text, quote_text: True,
+    )
+    svc.handle_group_message("g1", "Alice", "最近有什么新闻")
+    assert fake.last_allowed_tools is None
+
+
+def test_chat_gate_receives_quote_text():
+    seen = []
+
+    def gate(text, quote_text):
+        seen.append((text, quote_text))
+        return False
+
+    fake = FakeDeepSeek("ok")
+    svc = ChatService(
+        fake, GroupMemory(2, 30), "sys", web_search_gate=gate
+    )
+    svc.handle_group_message(
+        "g1",
+        "Alice",
+        "什么意思",
+        quote=QuotedMessage(sender="Bob", text="引用原文", kind="text"),
+    )
+    assert seen == [("什么意思", "引用原文")]

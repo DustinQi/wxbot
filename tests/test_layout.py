@@ -1,13 +1,17 @@
 from bridge.layout import (
+    canonical_sender,
     find_sidebar_chat_row,
     group_allowed,
     has_mention_content,
+    is_mentionable_sender,
     mentions_bot,
     normalize_group_name,
     normalize_sender,
     parse_group_title,
     parse_messages,
+    pick_sender_label,
     preview_is_stale,
+    sender_is_bot,
     sender_matches,
     sidebar_preview,
     split_quote_label,
@@ -194,12 +198,142 @@ def test_sidebar_preview_extracts_latest_preview():
     )
 
 
+def test_sidebar_preview_strips_mention_marker():
+    rows = [
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow(
+            "［有人@我］DustinQ：@小齐哥 新消息",
+            235,
+            178,
+            325,
+            31,
+        ),
+    ]
+    assert sidebar_preview(rows, "bot-test", 1760, 1280, 0.32) == (
+        "@小齐哥 新消息"
+    )
+
+
+def test_sidebar_preview_mention_marker_without_sender_colon():
+    rows = [
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow(
+            "［有人@我］本群最穷自行….",
+            235,
+            178,
+            292,
+            30,
+        ),
+    ]
+    assert sidebar_preview(rows, "bot-test", 1760, 1280, 0.32) == (
+        "本群最穷自行"
+    )
+
+
 def test_sender_matches_tolerates_ocr_typos():
     assert sender_matches("DustinQ", "DustinO")
     assert sender_matches("DustinQ", "DustinQ：")
     assert sender_matches("艾拉拉拉拉拉念", "艾拉拉拉拉拉令")
     assert not sender_matches("DustinQ", "completely")
     assert not sender_matches("L", "I")
+
+
+def test_canonical_sender_maps_ocr_typo_to_known_name():
+    known = ["DustinQ", "我看你们熄", "小齐哥"]
+    assert canonical_sender("DustinO", known) == "DustinQ"
+    assert canonical_sender("Dustino", known) == "DustinQ"
+
+
+def test_canonical_sender_prefers_known_spelling_on_exact_match():
+    known = ["一颗苹果、", "我看你们熄"]
+    assert canonical_sender("一颗苹果、", known) == "一颗苹果、"
+    assert canonical_sender("一颗苹果：", known) == "一颗苹果、"
+    assert canonical_sender("我看你们熄。", known) == "我看你们熄"
+
+
+def test_pick_sender_label_recovers_single_char_name_above_bubble():
+    rows = [
+        OcrRow("L", 742.4, 105.0, 11.9, 14.0),
+        OcrRow(
+            "你自己莫名其妙回答了3遍还要怪我？@小齐哥 并发量不",
+            758.6,
+            155.0,
+            713.1,
+            38.1,
+        ),
+    ]
+    assert (
+        pick_sender_label(
+            rows,
+            bubble_x=758.6,
+            bubble_y=155.0,
+            bubble_h=38.1,
+        )
+        == "L"
+    )
+
+
+def test_pick_sender_label_prefers_closest_label_above_bubble():
+    rows = [
+        OcrRow("Alice", 742.0, 90.0, 50.0, 18.0),
+        OcrRow("Bob", 742.0, 115.0, 40.0, 18.0),
+    ]
+    assert (
+        pick_sender_label(
+            rows,
+            bubble_x=758.0,
+            bubble_y=155.0,
+            bubble_h=38.0,
+        )
+        == "Bob"
+    )
+
+
+def test_pick_sender_label_rejects_noise_and_bubble_aligned_text():
+    rows = [
+        OcrRow("23:29", 742.0, 105.0, 50.0, 14.0),
+        OcrRow("DustinQ：@小齐哥", 742.0, 110.0, 120.0, 20.0),
+        OcrRow("上一段正文", 758.0, 120.0, 100.0, 20.0),
+        OcrRow("名" * 21, 742.0, 125.0, 200.0, 18.0),
+    ]
+    assert (
+        pick_sender_label(
+            rows,
+            bubble_x=758.0,
+            bubble_y=155.0,
+            bubble_h=38.0,
+        )
+        is None
+    )
+
+
+def test_is_mentionable_sender_rejects_placeholder():
+    assert is_mentionable_sender("L")
+    assert not is_mentionable_sender("群成员")
+    assert not is_mentionable_sender(" 群成员 ")
+    assert not is_mentionable_sender("")
+
+
+def test_sender_is_bot_matches_nickname_alias_and_rejects_others():
+    assert sender_is_bot("小齐哥", "小齐哥")
+    assert sender_is_bot("小齐哥。", "小齐哥")
+    assert sender_is_bot("小齐", "小齐哥", ["小齐"])
+    assert not sender_is_bot("小齐", "小齐哥")
+    assert not sender_is_bot("小齐哥的小号", "小齐哥")
+    assert not sender_is_bot("DustinQ", "小齐哥")
+    assert not sender_is_bot("", "小齐哥")
+
+
+def test_canonical_sender_ignores_duplicate_typo_in_known_list():
+    known = ["DustinQ", "一颗苹果、", "DustinO"]
+    assert canonical_sender("DustinO", known) == "DustinQ"
+
+
+def test_canonical_sender_leaves_unknown_or_short_names():
+    known = ["DustinQ", "L"]
+    assert canonical_sender("Yun", known) == "Yun"
+    assert canonical_sender("I", known) == "I"
+    assert canonical_sender("", known) == ""
 
 
 def test_preview_is_stale_matches_truncated_sidebar_preview():

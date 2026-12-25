@@ -98,7 +98,10 @@ def main(argv: list[str] | None = None) -> int:
         logger=logging.getLogger("style"),
     )
     profile = distill_style(
-        client, messages, config.style_corpus_max_chars
+        client,
+        messages,
+        config.style_corpus_max_chars,
+        imitate_users=config.style_imitate_users,
     )
     if not profile:
         print("蒸馏结果为空")

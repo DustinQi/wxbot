@@ -7,6 +7,7 @@ from bridge.quotes import (
     QuoteResolverDeps,
     extract_original_text,
     find_quote_label_row,
+    find_return_button,
     merge_ocr_text,
 )
 from bridge.window import WindowInfo
@@ -114,6 +115,29 @@ def test_find_quote_label_row_matches_muted_sender_row():
         )
         is None
     )
+
+
+def test_find_return_button_keeps_standalone_row():
+    standalone = OcrRow("＜回到引用位置", 1498, 928, 182, 30)
+    assert (
+        find_return_button([standalone], "回到引用位置")
+        is standalone
+    )
+
+
+def test_find_return_button_handles_ocr_merged_with_chat_text():
+    merged = OcrRow(
+        "后半场转到夸胡总，江总起的头，7姐和丝丝非要回到引用位置",
+        861.0,
+        924.0,
+        819.3,
+        42.0,
+    )
+    button = find_return_button([merged], "回到引用位置")
+    assert button is not None
+    assert button.x > 1400
+    assert button.x + button.w <= merged.x + merged.w
+    assert button.x + button.w > 1500
 
 
 def test_merge_ocr_text_overlaps_lines():
@@ -265,7 +289,11 @@ def test_resolve_text_errors_do_not_raise():
 
 
 from bridge.capture import BBox, PixelBuffer
-from bridge.quotes import locate_thumbnail
+from bridge.quotes import (
+    VIEWER_RENDER_POLL_ATTEMPTS,
+    VIEWER_RENDER_POLL_INTERVAL_S,
+    locate_thumbnail,
+)
 
 
 def _pixel_buffer(width, height, fill=(250, 250, 250)):
@@ -388,7 +416,13 @@ def test_resolve_image_polls_for_delayed_viewer_window():
         pixels=main_pixels,
     )
     viewer_image = FakeImage(
-        [], size=(400, 300), pixels=_pixel_buffer(400, 300, fill=(255, 255, 255))
+        [],
+        size=(400, 300),
+        pixels=_paint(
+            _pixel_buffer(400, 300, fill=(255, 255, 255)),
+            BBox(100, 100, 80, 120),
+            (200, 30, 30),
+        ),
     )
     viewer_window = WindowInfo(2, 300, 100, 800, 600)
     calls = []
@@ -412,6 +446,104 @@ def test_resolve_image_polls_for_delayed_viewer_window():
         True, "data:image/jpeg;base64,DELAYED"
     )
     assert len(calls) == 3
+    assert rec.escapes == 1
+
+
+def test_resolve_image_waits_for_viewer_content_to_render():
+    label = OcrRow("DustinQ：", 380, 340, 60, 20)
+    main_pixels = _paint(
+        _pixel_buffer(880, 640), BBox(450, 335, 30, 45), (20, 120, 200)
+    )
+    main_image = FakeImage(
+        [OcrRow("bot-test （2）", 300, 20, 100, 20), label],
+        size=(880, 640),
+        pixels=main_pixels,
+    )
+    blank_viewer = FakeImage(
+        [],
+        size=(400, 300),
+        pixels=_pixel_buffer(400, 300, fill=(255, 255, 255)),
+    )
+    rendered_viewer = FakeImage(
+        [],
+        size=(400, 300),
+        pixels=_paint(
+            _pixel_buffer(400, 300, fill=(255, 255, 255)),
+            BBox(100, 100, 80, 120),
+            (200, 30, 30),
+        ),
+    )
+    viewer_window = WindowInfo(2, 300, 100, 800, 600)
+    encoded = []
+    resolver, rec = make_deps(
+        [main_image, blank_viewer, rendered_viewer],
+        [],
+        image_pixels=lambda image: image.pixels,
+        is_muted=lambda pixels, row: row == label,
+        find_viewer_window=lambda window, exclude_ids: viewer_window,
+        encode_image_data_url=lambda image, **kwargs: encoded.append(
+            image
+        )
+        or "data:image/jpeg;base64,VIEWER",
+    )
+    result = resolver.resolve_image(
+        "DustinQ", main_image, main_image.rows
+    )
+    assert result == ImageQuoteResult(
+        True, "data:image/jpeg;base64,VIEWER"
+    )
+    assert encoded == [rendered_viewer]
+    assert VIEWER_RENDER_POLL_INTERVAL_S in rec.sleeps
+    assert rec.escapes == 1
+
+
+def test_resolve_image_degrades_when_viewer_stays_blank():
+    label = OcrRow("DustinQ：", 380, 340, 60, 20)
+    main_pixels = _paint(
+        _pixel_buffer(880, 640), BBox(450, 335, 30, 45), (20, 120, 200)
+    )
+    main_image = FakeImage(
+        [OcrRow("bot-test （2）", 300, 20, 100, 20), label],
+        size=(880, 640),
+        pixels=main_pixels,
+    )
+    blank_viewer = FakeImage(
+        [],
+        size=(400, 300),
+        pixels=_pixel_buffer(400, 300, fill=(255, 255, 255)),
+    )
+    viewer_window = WindowInfo(2, 300, 100, 800, 600)
+    viewer_captures = 0
+
+    def capture_by_window(window):
+        nonlocal viewer_captures
+        if window.window_id == 1:
+            return main_image
+        viewer_captures += 1
+        return blank_viewer
+
+    encode_calls = []
+    resolver, rec = make_deps(
+        [],
+        [],
+        image_pixels=lambda image: image.pixels,
+        is_muted=lambda pixels, row: row == label,
+        find_viewer_window=lambda window, exclude_ids: viewer_window,
+        capture_window=capture_by_window,
+        encode_image_data_url=lambda image, **kwargs: encode_calls.append(
+            image
+        )
+        or "data",
+    )
+    result = resolver.resolve_image(
+        "DustinQ", main_image, main_image.rows
+    )
+    assert result == ImageQuoteResult(True, None)
+    assert encode_calls == []
+    assert viewer_captures == VIEWER_RENDER_POLL_ATTEMPTS
+    assert rec.sleeps.count(VIEWER_RENDER_POLL_INTERVAL_S) >= (
+        VIEWER_RENDER_POLL_ATTEMPTS - 1
+    )
     assert rec.escapes == 1
 
 
@@ -462,7 +594,13 @@ def test_resolve_image_recaptures_fresh_frame_before_locating():
         pixels=fresh_pixels,
     )
     viewer_image = FakeImage(
-        [], size=(400, 300), pixels=_pixel_buffer(400, 300, fill=(255, 255, 255))
+        [],
+        size=(400, 300),
+        pixels=_paint(
+            _pixel_buffer(400, 300, fill=(255, 255, 255)),
+            BBox(100, 100, 80, 120),
+            (200, 30, 30),
+        ),
     )
     viewer_window = WindowInfo(2, 300, 100, 800, 600)
     resolver, rec = make_deps(
@@ -519,7 +657,13 @@ def test_resolve_image_presses_escape_again_when_viewer_persists():
         pixels=main_pixels,
     )
     viewer_image = FakeImage(
-        [], size=(400, 300), pixels=_pixel_buffer(400, 300, fill=(255, 255, 255))
+        [],
+        size=(400, 300),
+        pixels=_paint(
+            _pixel_buffer(400, 300, fill=(255, 255, 255)),
+            BBox(100, 100, 80, 120),
+            (200, 30, 30),
+        ),
     )
     viewer_window = WindowInfo(2, 300, 100, 800, 600)
     ids = iter([set(), {2}])

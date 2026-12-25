@@ -1,5 +1,5 @@
 from core.chat import ChatResult
-from core.runtime import BotRuntime
+from core.runtime import BotRuntime, EMPTY_MENTION_PROMPT
 from config import load_config
 from transport.base import Message, QuotedMessage
 
@@ -231,3 +231,62 @@ def test_runtime_quote_only_mention_is_not_ignored():
     assert chat.calls == [("bot-test", "DustinQ", "")]
     assert chat.quotes == [quote]
     assert transport.sent_quotes == [("bot-test", "ref-1", "你好呀")]
+
+
+def test_runtime_empty_mention_asks_for_intent():
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="@小齐哥",
+        is_at_me=True,
+        msg_ref="ref-1",
+    )
+    runtime, transport, chat = make_runtime([[message]])
+    runtime.tick()
+    assert chat.calls == [
+        ("bot-test", "DustinQ", EMPTY_MENTION_PROMPT)
+    ]
+    assert transport.sent_quotes == [
+        ("bot-test", "ref-1", "你好呀")
+    ]
+
+
+def test_runtime_native_fallback_mentions_real_sender():
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="@小齐哥 测试",
+        is_at_me=True,
+        msg_ref=None,
+    )
+    runtime, transport, _ = make_runtime([[message]])
+    runtime.tick()
+    assert transport.sent_text == [("bot-test", "@DustinQ 你好呀")]
+
+
+def test_runtime_native_fallback_skips_placeholder_sender():
+    message = Message(
+        group="bot-test",
+        sender="群成员",
+        text="@小齐哥 测试",
+        is_at_me=True,
+        msg_ref=None,
+    )
+    runtime, transport, _ = make_runtime([[message]])
+    runtime.tick()
+    assert transport.sent_text == [("bot-test", "你好呀")]
+
+
+def test_runtime_text_quote_mode_skips_placeholder_sender():
+    message = Message(
+        group="bot-test",
+        sender="群成员",
+        text="@小齐哥 测试",
+        is_at_me=True,
+        msg_ref="ref-1",
+    )
+    runtime, transport, _ = make_runtime(
+        [[message]], env={"QUOTE_MODE": "text"}
+    )
+    runtime.tick()
+    assert transport.sent_text == [("bot-test", "你好呀")]

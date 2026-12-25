@@ -45,6 +45,7 @@ class Config:
     style_refresh_days: int
     style_min_new_messages: int
     style_corpus_max_chars: int
+    style_imitate_users: tuple[str, ...]
     learning_check_seconds: float
     learning_weekly_day: int
     learning_weekly_hour: int
@@ -58,6 +59,12 @@ class Config:
     web_search_max_results: int
     web_search_timeout_seconds: float
     web_search_max_rounds: int
+    web_search_provider: str
+    anysearch_api_key: str
+    anysearch_base_url: str
+    chat_history_enabled: bool
+    chat_history_max_hours: int
+    chat_history_max_chars: int
     refresh_chat_on_stale: bool
     refresh_fallback_chat: str
     auto_focus_chat: str
@@ -161,8 +168,10 @@ def _bool(env: Mapping[str, str], key: str, default: bool) -> bool:
     raise ConfigError(f"{key} 必须是布尔值")
 
 
-def _list(env: Mapping[str, str], key: str) -> tuple[str, ...]:
-    raw = env.get(key, "")
+def _list(
+    env: Mapping[str, str], key: str, default: str = ""
+) -> tuple[str, ...]:
+    raw = env.get(key, default)
     return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
@@ -178,6 +187,11 @@ def load_config(env: Mapping[str, str]) -> Config:
     quote_mode = _str(env, "QUOTE_MODE", "native").lower()
     if quote_mode not in {"native", "text", "off"}:
         raise ConfigError("QUOTE_MODE 必须是 native/text/off")
+    web_search_provider = _str(
+        env, "WEB_SEARCH_PROVIDER", "anysearch"
+    ).lower()
+    if web_search_provider not in {"anysearch", "bing"}:
+        raise ConfigError("WEB_SEARCH_PROVIDER 必须是 anysearch/bing")
 
     return Config(
         deepseek_api_key=deepseek_api_key,
@@ -218,7 +232,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         persona_path=_str(
             env, "PERSONA_PATH", "prompts/persona.md"
         ),
-        prompt_max_chars=_int(env, "PROMPT_MAX_CHARS", 3000),
+        prompt_max_chars=_int(env, "PROMPT_MAX_CHARS", 5000),
         style_enabled=_bool(env, "STYLE_ENABLED", True),
         style_corpus_dir=_str(env, "STYLE_CORPUS_DIR", "corpus"),
         style_dir=_str(env, "STYLE_DIR", "runtime/style"),
@@ -228,6 +242,10 @@ def load_config(env: Mapping[str, str]) -> Config:
         ),
         style_corpus_max_chars=_int(
             env, "STYLE_CORPUS_MAX_CHARS", 100000
+        ),
+        style_imitate_users=(
+            _list(env, "STYLE_IMITATE_USERS", "DustinQ")
+            or ("DustinQ",)
         ),
         learning_check_seconds=_float(
             env, "LEARNING_CHECK_SECONDS", 300.0, minimum=1.0
@@ -254,6 +272,20 @@ def load_config(env: Mapping[str, str]) -> Config:
             env, "WEB_SEARCH_TIMEOUT_SECONDS", 8.0, minimum=1.0
         ),
         web_search_max_rounds=_int(env, "WEB_SEARCH_MAX_ROUNDS", 3),
+        web_search_provider=web_search_provider,
+        anysearch_api_key=_str(env, "ANYSEARCH_API_KEY", ""),
+        anysearch_base_url=_str(
+            env, "ANYSEARCH_BASE_URL", "https://api.anysearch.com"
+        ),
+        chat_history_enabled=_bool(
+            env, "CHAT_HISTORY_ENABLED", True
+        ),
+        chat_history_max_hours=_bounded_int(
+            env, "CHAT_HISTORY_MAX_HOURS", 24, minimum=1, maximum=168
+        ),
+        chat_history_max_chars=_bounded_int(
+            env, "CHAT_HISTORY_MAX_CHARS", 8000, minimum=200, maximum=8000
+        ),
         refresh_chat_on_stale=_bool(
             env, "REFRESH_CHAT_ON_STALE", True
         ),

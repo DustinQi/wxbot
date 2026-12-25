@@ -265,6 +265,15 @@ def test_verify_sent_false_when_input_still_contains_text():
     )
 
 
+def test_verify_sent_ignores_sidebar_preview_matching_reply_prefix():
+    reply = "Dustin，你这图我这边看是张白纸"
+    bubble = OcrRow(reply, 876, 783, 705, 38)
+    sidebar = OcrRow("Dustin，你这图我这边看…", 235, 178, 288, 30)
+    assert verify_sent(
+        [sidebar, bubble, PLACEHOLDER], reply, 1760, 1280, 0.32
+    )
+
+
 def test_verification_requires_outgoing_bubble():
     assert not verify_sent(
         [PLACEHOLDER], "spike 测试回复", 1760, 1280, 0.34
@@ -501,3 +510,110 @@ def test_sender_quote_fallback_without_mention_prefix():
     assert deps.paste_calls == ["回复"]
     assert deps.clear_calls == 2
     assert len(deps.clicks) == 3
+
+
+def test_sender_quote_fallback_skips_placeholder_sender():
+    deps = FakeDeps([[], [SEND], [OUT, PLACEHOLDER]])
+    assert (
+        Sender(deps).send_text(
+            "回复", QuoteTarget("群成员", "@小齐哥 测试", 250)
+        )
+        is True
+    )
+    assert deps.paste_calls == ["回复"]
+
+
+def test_sender_text_mode_skips_placeholder_sender():
+    deps = FakeDeps([[SEND], [OUT, PLACEHOLDER]])
+    deps.quote_mode = "text"
+    assert (
+        Sender(deps).send_text(
+            "回复", QuoteTarget("群成员", "@小齐哥 测试", 250)
+        )
+        is True
+    )
+    assert deps.paste_calls == ["回复"]
+
+
+def test_sender_quote_confirmation_tolerates_wrapped_multiline_target():
+    sender = OcrRow("L", 739.0, 190.0, 14.0, 24.0)
+    first_line = "你自己莫名其妙回答了3遍还要怪我？@小齐哥 并发量不"
+    second_line = "够了？死机了？网线被拔了？欠费了？"
+    target = OcrRow(first_line, 764.0, 242.0, 500.0, 40.0)
+    menu = [target, OcrRow("引用", 1007.0, 840.0, 58.0, 33.0)]
+    quote_input = [
+        OcrRow(
+            "L：你自己莫名其妙回答了3遍还要怪我？@小齐哥 并",
+            600.0,
+            1100.0,
+            500.0,
+            30.0,
+        ),
+        OcrRow(
+            "发量不够了？死机了？网线被拔了？欠费了？",
+            600.0,
+            1132.0,
+            400.0,
+            30.0,
+        ),
+    ]
+    send = [OcrRow("发送", 1639.0, 1195.0, 51.0, 28.0)]
+    out = [OcrRow("回复", 1414.0, 819.0, 171.0, 33.0), PLACEHOLDER]
+    deps = FakeDeps([[sender, target], menu, quote_input, send, out])
+    assert (
+        Sender(deps).send_text(
+            "回复",
+            QuoteTarget("L", f"{first_line}\n{second_line}", 250.0),
+        )
+        is True
+    )
+    assert deps.escapes == 0
+    assert deps.paste_calls == ["回复"]
+
+
+def test_sender_quote_confirmation_accepts_truncated_card_preview():
+    sender = OcrRow("DustinQ", 739.0, 190.0, 92.0, 24.0)
+    quote_text = "这是一段很长的引用内容，用来测试输入框引用卡片被省略号截断后的确认逻辑"
+    target = OcrRow(quote_text, 764.0, 242.0, 500.0, 40.0)
+    menu = [target, OcrRow("引用", 1007.0, 840.0, 58.0, 33.0)]
+    quote_input = [
+        OcrRow(
+            "DustinQ：这是一段很长的引用内容，…",
+            600.0,
+            1100.0,
+            400.0,
+            30.0,
+        )
+    ]
+    send = [OcrRow("发送", 1639.0, 1195.0, 51.0, 28.0)]
+    out = [OcrRow("回复", 1414.0, 819.0, 171.0, 33.0), PLACEHOLDER]
+    deps = FakeDeps([[sender, target], menu, quote_input, send, out])
+    assert (
+        Sender(deps).send_text(
+            "回复", QuoteTarget("DustinQ", quote_text, 250.0)
+        )
+        is True
+    )
+    assert deps.escapes == 0
+    assert deps.paste_calls == ["回复"]
+
+
+def test_sender_quote_fallback_closes_unconfirmed_quote_card():
+    sender = OcrRow("DustinQ", 739.0, 190.0, 92.0, 24.0)
+    target = OcrRow("@小齐哥 测试", 764.0, 242.0, 240.0, 40.0)
+    menu = [target, OcrRow("引用", 1007.0, 840.0, 58.0, 33.0)]
+    quote_input = [
+        OcrRow("Alice：@小齐哥 测试", 600.0, 1100.0, 300.0, 30.0)
+    ]
+    send = [OcrRow("发送", 1639.0, 1195.0, 51.0, 28.0)]
+    out = [OcrRow("回复", 1414.0, 819.0, 171.0, 33.0), PLACEHOLDER]
+    deps = FakeDeps([[sender, target], menu, quote_input, send, out])
+    assert (
+        Sender(deps).send_text(
+            "回复", QuoteTarget("DustinQ", "@小齐哥 测试", 250.0)
+        )
+        is True
+    )
+    assert deps.escapes == 1
+    assert deps.paste_calls == ["@DustinQ 回复"]
+    assert len(deps.clicks) == 5

@@ -1,12 +1,12 @@
 # wxbot
 
-家庭群机器人「小齐哥」：macOS 本地视觉 RPA（截图 + Vision OCR + CGEvent）+ DeepSeek。不依赖第三方微信桥、Hook 或数据库解密。支持原生引用、每日额度、成员画像/名册，以及 `web_search` / `get_weather` 工具查询最新信息和天气。
+家庭群机器人「小齐哥」：macOS 本地视觉 RPA（截图 + Vision OCR + CGEvent）+ DeepSeek。不依赖第三方微信桥、Hook 或数据库解密。支持原生引用、每日额度、成员画像/名册，以及 `web_search` / `get_weather` / `get_chat_history` 工具查询最新信息、天气和本群最近聊天记录（读取窗口受 `CHAT_HISTORY_MAX_HOURS` / `CHAT_HISTORY_MAX_CHARS` 限制）。`web_search` 默认走 AnySearch 搜索 API（匿名可试用；配置 `ANYSEARCH_API_KEY` 后每天 1000 次免费额度），失败自动回退 Bing；`WEB_SEARCH_PROVIDER=bing` 可强制只用 Bing。
 
 ## 快速开始
 
 ```bash
 cd /Volumes/work/repo/wxbot
-./venv/bin/pytest -q          # 199 passed, 2 skipped
+./venv/bin/pytest -q          # 361 passed, 2 skipped
 cp .env.example .env          # 填入 DEEPSEEK_API_KEY / 群名 / 大号昵称
 chmod 600 .env
 ./run.sh                      # caffeinate + app.py

@@ -190,6 +190,43 @@ def crop_image(image: Any, x: float, y: float, w: float, h: float) -> Any:
     return cropped
 
 
+def upscale_image(image: Any, factor: float = 2.0) -> Any:
+    from Quartz import (
+        CGBitmapContextCreate,
+        CGBitmapContextCreateImage,
+        CGColorSpaceCreateDeviceRGB,
+        CGContextDrawImage,
+        CGRectMake,
+        kCGImageAlphaPremultipliedLast,
+    )
+
+    if factor <= 0:
+        raise ValueError("factor must be positive")
+    if factor == 1:
+        return image
+    width, height = image_size(image)
+    new_width = max(1, int(round(width * factor)))
+    new_height = max(1, int(round(height * factor)))
+    ctx = CGBitmapContextCreate(
+        None,
+        new_width,
+        new_height,
+        8,
+        new_width * 4,
+        CGColorSpaceCreateDeviceRGB(),
+        kCGImageAlphaPremultipliedLast,
+    )
+    if ctx is None:
+        raise CaptureError("failed to create upscale context")
+    CGContextDrawImage(
+        ctx, CGRectMake(0, 0, new_width, new_height), image
+    )
+    upscaled = CGBitmapContextCreateImage(ctx)
+    if upscaled is None:
+        raise CaptureError("failed to create upscaled image")
+    return upscaled
+
+
 def resize_image(image: Any, max_edge: int) -> Any:
     from Quartz import (
         CGBitmapContextCreate,

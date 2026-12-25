@@ -6,6 +6,7 @@ from datetime import datetime
 from config import load_config
 from core.collector import ChatCollector
 from core.learning import (
+    EXTRACTION_SYSTEM,
     LearningScheduler,
     ProfileLearner,
     chunk_records,
@@ -104,6 +105,11 @@ def make_learner(tmp_path, replies, env=None):
         clock=lambda: NOW,
     )
     return learner, collector, state, store, client
+
+
+def test_extraction_prompt_has_no_sensitive_topic_filter():
+    assert "不记录敏感信息" not in EXTRACTION_SYSTEM
+    assert "健康、财务、政治" not in EXTRACTION_SYSTEM
 
 
 def test_latest_weekly_window_anchor():

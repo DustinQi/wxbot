@@ -6,6 +6,7 @@ from bridge.monitor import Monitor, MonitorDeps
 from config import load_config
 from core.chat import ChatResult
 from core.quota import QUOTA_NOTICE, QuotaDecision, QuotaStore
+from core.runtime import EMPTY_MENTION_PROMPT
 from bridge.quotes import ImageQuoteResult
 from transport.base import QuotedMessage
 
@@ -90,10 +91,11 @@ class FakeQuota:
 def message_rows(text, y, sender="DustinQ", direction="in"):
     if direction == "out":
         return [OcrRow(text, 1420, y, 180, 34)]
-    return [
-        OcrRow(sender, 807, y - 60, 91, 25),
-        OcrRow(text, 832, y, 240, 33),
-    ]
+    rows = []
+    if sender is not None:
+        rows.append(OcrRow(sender, 807, y - 60, 91, 25))
+    rows.append(OcrRow(text, 832, y, 240, 33))
+    return rows
 
 
 def frame(*groups, title=TITLE):
@@ -136,6 +138,9 @@ def make_monitor(
     focus_chat=None,
     quote_resolver=None,
     quote_row_checker=None,
+    sender_resolver=None,
+    crop_image=None,
+    scale_image=None,
 ):
     capture = FakeCapture(frames)
     chat = FakeChat(reply=reply, error=error)
@@ -159,6 +164,9 @@ def make_monitor(
         focus_chat=focus_chat,
         quote_resolver=quote_resolver,
         quote_row_checker=quote_row_checker,
+        sender_resolver=sender_resolver,
+        crop_image=crop_image,
+        scale_image=scale_image,
     )
     return Monitor(deps), capture, chat, sender
 
@@ -188,25 +196,123 @@ def test_at_message_gets_reply():
     assert chat.calls == [("bot-test", "DustinQ", "测试")]
 
 
-def test_empty_mention_is_ignored():
+def test_ocr_typo_sender_is_canonicalized_for_chat_and_quote():
+    def resolve(group, sender):
+        return {"DustinO": "DustinQ"}.get(sender, sender)
+
+    collector = FakeCollector()
+    mon, _, chat, sender = make_monitor(
+        [
+            frame(),
+            frame(message_rows("@小齐哥 测试", 500, sender="DustinO")),
+        ],
+        collector=collector,
+        sender_resolver=resolve,
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "测试")]
+    assert collector.appends == [("bot-test", "DustinQ", "@小齐哥 测试")]
+    assert sender.quotes[0].sender == "DustinQ"
+
+
+def test_missing_sender_label_is_recovered_from_crop():
+    def crop(image, x, y, w, h):
+        return FakeImage(
+            [OcrRow("L", 807.0 - x, 440.0 - y, 14.0, 18.0)]
+        )
+
+    collector = FakeCollector()
+    mon, _, chat, sender = make_monitor(
+        [
+            frame(),
+            frame(message_rows("@小齐哥 测试", 500, sender=None)),
+        ],
+        collector=collector,
+        crop_image=crop,
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [("bot-test", "L", "测试")]
+    assert collector.appends == [("bot-test", "L", "@小齐哥 测试")]
+    assert sender.quotes[0].sender == "L"
+
+
+def test_sender_recovery_failure_keeps_placeholder():
+    def crop(image, x, y, w, h):
+        raise RuntimeError("crop failed")
+
+    mon, _, chat, sender = make_monitor(
+        [
+            frame(),
+            frame(message_rows("@小齐哥 测试", 500, sender=None)),
+        ],
+        crop_image=crop,
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [("bot-test", "群成员", "测试")]
+    assert sender.quotes[0].sender == "群成员"
+
+
+def test_sender_recovery_maps_upscaled_crop_coordinates():
+    def crop(image, x, y, w, h):
+        return FakeImage(
+            [OcrRow("L", 807.0 - x, 440.0 - y, 14.0, 18.0)]
+        )
+
+    def scale(image, factor):
+        return FakeImage(
+            [
+                OcrRow(
+                    row.text,
+                    row.x * factor,
+                    row.y * factor,
+                    row.w * factor,
+                    row.h * factor,
+                )
+                for row in image.rows
+            ]
+        )
+
+    mon, _, chat, sender = make_monitor(
+        [
+            frame(),
+            frame(message_rows("@小齐哥 测试", 500, sender=None)),
+        ],
+        crop_image=crop,
+        scale_image=scale,
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [("bot-test", "L", "测试")]
+    assert sender.quotes[0].sender == "L"
+
+
+def test_empty_mention_asks_for_intent():
     mon, _, chat, sender = make_monitor(
         [frame(), frame(message_rows("@小齐哥", 500))]
     )
     mon.tick()
     mon.tick()
-    assert chat.calls == []
-    assert sender.sent == []
+    assert chat.calls == [
+        ("bot-test", "DustinQ", EMPTY_MENTION_PROMPT)
+    ]
+    assert sender.sent == ["你好呀"]
 
 
-def test_empty_mention_does_not_consume_quota():
-    quota = FakeQuota([])
-    mon, _, _, _ = make_monitor(
+def test_empty_mention_consumes_quota():
+    quota = FakeQuota([QuotaDecision(True, False, 1, 50, False)])
+    mon, _, chat, _ = make_monitor(
         [frame(), frame(message_rows("@小齐哥", 500))],
         quota=quota,
     )
     mon.tick()
     mon.tick()
-    assert quota.calls == []
+    assert quota.calls == [("bot-test", "DustinQ")]
+    assert chat.calls == [
+        ("bot-test", "DustinQ", EMPTY_MENTION_PROMPT)
+    ]
 
 
 def test_fullwidth_mention_gets_reply():
@@ -492,6 +598,47 @@ def test_monitor_stops_blocking_when_stale_refresh_keeps_failing():
     assert sender.sent == ["你好呀"]
 
 
+def test_stale_refresh_not_blocked_by_seen_at_mention():
+    refreshes = []
+    sidebar_ok = [
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow("DustinQ：@小齐哥 旧问题", 235, 178, 300, 31),
+    ]
+    sidebar_stale = [
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow("DustinQ：外面有新消息", 235, 178, 300, 31),
+    ]
+    sidebar_new = [
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow("DustinQ：@小齐哥 新问题", 235, 178, 300, 31),
+    ]
+    first = FakeImage(
+        [TITLE, *sidebar_ok, *message_rows("@小齐哥 旧问题", 500)]
+    )
+    second = FakeImage(
+        [TITLE, *sidebar_stale, *message_rows("@小齐哥 旧问题", 500)]
+    )
+    third = FakeImage(
+        [
+            TITLE,
+            *sidebar_new,
+            *message_rows("@小齐哥 旧问题", 500),
+            *message_rows("@小齐哥 新问题", 700),
+        ]
+    )
+    mon, _, chat, _ = make_monitor(
+        [first, second, third],
+        refresh_chat=lambda: refreshes.append(1),
+    )
+    mon.tick()
+    assert refreshes == []
+    mon.tick()
+    assert refreshes == [1]
+    assert chat.calls == []
+    mon.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "新问题")]
+
+
 def test_collector_failure_does_not_block_reply():
     mon, _, chat, sender = make_monitor(
         [frame(), frame(message_rows("@小齐哥 测试", 500))],
@@ -775,8 +922,20 @@ def test_image_quote_failure_maps_to_failed_image_or_unknown():
 
 
 def test_non_at_quote_message_does_not_call_resolver():
-    q1 = OcrRow("小齐哥：《加班志》工位灯火到三更，谁把青春换虚", 758, 560, 565, 34)
-    q2 = OcrRow("名。群里点赞抢头名，方案改了七遍整，只因领导.", 762, 595, 573, 31)
+    q1 = OcrRow(
+        "邪恶鲨鱼棍：《加班志》工位灯火到三更，谁把青春换虚",
+        758,
+        560,
+        565,
+        34,
+    )
+    q2 = OcrRow(
+        "名。群里点赞抢头名，方案改了七遍整，只因领导.",
+        762,
+        595,
+        573,
+        31,
+    )
     resolver = FakeResolver(text="完整原文")
     collector = FakeCollector()
     mon, _, chat, sender = make_monitor(
@@ -792,6 +951,108 @@ def test_non_at_quote_message_does_not_call_resolver():
     assert chat.calls == []
     assert sender.sent == []
     assert collector.appends == [("bot-test", "DustinQ", "普通消息")]
+
+
+def test_non_at_quote_of_bot_triggers_reply():
+    quote_row = OcrRow("小齐哥：就这个群 别的没有", 762, 570, 240, 27)
+    resolver = FakeResolver()
+    mon, _, chat, sender = make_monitor(
+        [
+            frame(),
+            frame(message_rows("你确定吗", 500), [quote_row]),
+        ],
+        quote_resolver=resolver,
+        quote_row_checker=muted_checker(quote_row),
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "你确定吗")]
+    assert chat.quotes == [
+        QuotedMessage(
+            sender="小齐哥", text="就这个群 别的没有", kind="text"
+        )
+    ]
+    assert resolver.text_calls == []
+    assert sender.sent == ["你好呀"]
+
+
+def test_non_at_quote_of_bot_alias_triggers_reply():
+    quote_row = OcrRow("小齐：就这个群 别的没有", 762, 570, 240, 27)
+    mon, _, chat, _ = make_monitor(
+        [
+            frame(),
+            frame(message_rows("你确定吗", 500), [quote_row]),
+        ],
+        env={"BOT_NICKNAME_ALIASES": "小齐"},
+        quote_resolver=FakeResolver(),
+        quote_row_checker=muted_checker(quote_row),
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "你确定吗")]
+
+
+def test_non_at_truncated_quote_of_bot_uses_resolver_text():
+    q1 = OcrRow(
+        "小齐哥：《加班志》工位灯火到三更，谁把青春换虚",
+        758,
+        560,
+        565,
+        34,
+    )
+    q2 = OcrRow(
+        "名。群里点赞抢头名，方案改了七遍整，只因领导.",
+        762,
+        595,
+        573,
+        31,
+    )
+    resolver = FakeResolver(text="完整原文")
+    mon, _, chat, _ = make_monitor(
+        [frame(), frame(message_rows("继续", 500), [q1, q2])],
+        quote_resolver=resolver,
+        quote_row_checker=muted_checker(q1, q2),
+    )
+    mon.tick()
+    mon.tick()
+    assert len(resolver.text_calls) == 1
+    assert chat.quotes == [
+        QuotedMessage(sender="小齐哥", text="完整原文", kind="text")
+    ]
+
+
+def test_stale_refresh_skipped_when_frame_has_quote_of_bot():
+    events = []
+    quote_row = OcrRow("小齐哥：就这个群 别的没有", 762, 570, 240, 27)
+    sidebar_ok = [
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow("DustinQ：hello", 235, 178, 300, 31),
+    ]
+    sidebar_stale = [
+        OcrRow("bot-test", 235, 137, 110, 27),
+        OcrRow("DustinQ：群外话题", 235, 178, 300, 31),
+    ]
+    first = FakeImage([TITLE, *sidebar_ok, *message_rows("hello", 300)])
+    second = FakeImage(
+        [
+            TITLE,
+            *sidebar_stale,
+            *message_rows("hello", 300),
+            *message_rows("你确定吗", 500),
+            quote_row,
+        ]
+    )
+    mon, _, chat, _ = make_monitor(
+        [first, second],
+        refresh_chat=lambda: events.append("refresh"),
+        quote_resolver=FakeResolver(),
+        quote_row_checker=muted_checker(quote_row),
+    )
+    chat.on_call = lambda _chat: events.append("chat")
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [("bot-test", "DustinQ", "你确定吗")]
+    assert events[0] == "chat"
 
 
 def test_quote_only_mention_is_answered():

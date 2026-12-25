@@ -22,6 +22,9 @@ _SIDEBAR_TIME_RE = re.compile(
     r"\d{1,4}[/-]\d{1,2}(?:[/-]\d{1,2})?"
     r")\s*$"
 )
+_SIDEBAR_MENTION_RE = re.compile(
+    r"^\s*[\[［]\s*有人@我\s*[\]］]\s*"
+)
 _SYSTEM_MARKERS = (
     "修改群名",
     "加入了群聊",
@@ -36,6 +39,13 @@ TITLE_HEIGHT_RATIO = 0.10
 INPUT_AREA_RATIO = 0.76
 OUTGOING_MIN_X_RATIO = 0.20
 QUOTE_TRUNCATION_CHARS = 30
+PLACEHOLDER_SENDER = "群成员"
+SENDER_LABEL_MAX_LENGTH = 20
+SENDER_LABEL_MAX_GAP = 80.0
+SENDER_LABEL_MIN_BOTTOM_GAP = 4.0
+SENDER_LABEL_MIN_OFFSET = -65.0
+SENDER_LABEL_MAX_OFFSET = -10.0
+SENDER_LABEL_MAX_HEIGHT = 40.0
 _QUOTE_LABEL_RE = re.compile(r"^\s*([^:：\n]{1,20})\s*[:：]\s*(.*)$", re.S)
 _ELLIPSIS_ENDINGS = ("…", "...", "⋯", "..")
 
@@ -55,6 +65,11 @@ def normalize_sender(text: str) -> str:
     return normalized
 
 
+def is_mentionable_sender(sender: str) -> bool:
+    name = sender.strip()
+    return bool(name) and name != PLACEHOLDER_SENDER
+
+
 def sender_matches(expected: str, observed: str) -> bool:
     left = normalize_sender(expected)
     right = normalize_sender(observed)
@@ -65,6 +80,65 @@ def sender_matches(expected: str, observed: str) -> bool:
     if min(len(left), len(right)) < 3:
         return False
     return SequenceMatcher(None, left, right).ratio() >= 0.8
+
+
+def sender_is_bot(
+    sender: str, nickname: str, aliases: Sequence[str] = ()
+) -> bool:
+    observed = normalize_sender(sender)
+    if not observed:
+        return False
+    for target in (nickname, *aliases):
+        expected = normalize_sender(target)
+        if not expected:
+            continue
+        if observed == expected:
+            return True
+        if min(len(observed), len(expected)) >= 3 and (
+            SequenceMatcher(None, observed, expected).ratio() >= 0.8
+        ):
+            return True
+    return False
+
+
+def _similar_sender(left: str, right: str) -> bool:
+    if min(len(left), len(right)) < 3:
+        return False
+    return SequenceMatcher(None, left, right).ratio() >= 0.8
+
+
+def canonical_sender(name: str, known: Sequence[str]) -> str:
+    raw = str(name).strip()
+    target = normalize_sender(raw)
+    if not target:
+        return raw
+    canonical: list[tuple[str, str]] = []
+    for item in known:
+        candidate = str(item).strip()
+        key = normalize_sender(candidate)
+        if not key:
+            continue
+        if any(key == existing for _, existing in canonical):
+            continue
+        if any(
+            _similar_sender(key, existing)
+            for _, existing in canonical
+        ):
+            continue
+        canonical.append((candidate, key))
+    for candidate, key in canonical:
+        if key == target:
+            return candidate
+    best: tuple[float, str] | None = None
+    for candidate, key in canonical:
+        if not _similar_sender(target, key):
+            continue
+        ratio = SequenceMatcher(None, target, key).ratio()
+        if best is None or ratio > best[0]:
+            best = (ratio, candidate)
+    if best is None:
+        return raw
+    return best[1]
 
 
 def mentions_bot(
@@ -213,7 +287,7 @@ def sidebar_preview(
     if not candidates:
         return ""
     preview_row = min(candidates, key=lambda item: item.y)
-    text = preview_row.text.strip()
+    text = _SIDEBAR_MENTION_RE.sub("", preview_row.text.strip())
     for separator in ("：", ":"):
         if separator in text:
             name, _, rest = text.partition(separator)
@@ -304,6 +378,40 @@ def _is_noise(row: OcrRow) -> bool:
     if _TIMESTAMP_RE.fullmatch(text):
         return True
     return any(marker in text for marker in _SYSTEM_MARKERS)
+
+
+def pick_sender_label(
+    rows: Sequence[OcrRow],
+    *,
+    bubble_x: float,
+    bubble_y: float,
+    bubble_h: float,
+) -> str | None:
+    candidates: list[OcrRow] = []
+    max_height = max(SENDER_LABEL_MAX_HEIGHT, bubble_h * 1.2)
+    for row in rows:
+        text = row.text.strip()
+        if not text or len(text) > SENDER_LABEL_MAX_LENGTH:
+            continue
+        if "\n" in text or text.startswith(("@", "＠")):
+            continue
+        if ":" in text or "：" in text:
+            continue
+        if _is_noise(row):
+            continue
+        offset = row.x - bubble_x
+        if offset < SENDER_LABEL_MIN_OFFSET or offset > SENDER_LABEL_MAX_OFFSET:
+            continue
+        if row.y < bubble_y - SENDER_LABEL_MAX_GAP:
+            continue
+        if row.y + row.h > bubble_y - SENDER_LABEL_MIN_BOTTOM_GAP:
+            continue
+        if row.h > max_height:
+            continue
+        candidates.append(row)
+    if not candidates:
+        return None
+    return max(candidates, key=lambda row: row.y).text.strip()
 
 
 def _quote_from_block(
@@ -424,7 +532,7 @@ def parse_messages(
         if direction == "out":
             sender = ""
         elif not sender:
-            sender = "群成员"
+            sender = PLACEHOLDER_SENDER
         last_row = block[-1][0]
         messages.append(
             ParsedMessage(

@@ -6,6 +6,7 @@ import json
 import os
 import re
 import ssl
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
@@ -18,8 +19,11 @@ WEB_TOOL_SCHEMAS = [
         "function": {
             "name": "web_search",
             "description": (
-                "搜索互联网获取最新或模型不确定的信息（新闻、事实、人物、事件等）。"
-                "返回若干条标题、摘要和链接。"
+                "搜索互联网获取实时或外部信息（新闻、赛程比分、价格行情、"
+                "近期事件、新发布等）；仅在问题确实需要最新信息且你不知道时调用，"
+                "闲聊、观点、创作、群内话题不要调用。同一次回答最多调用一次，"
+                "不要并行发多个相似查询。返回若干条标题、来源和摘要；请根据摘要"
+                "用你平时的口吻归纳分析后简短回答，不要原样粘贴标题列表、链接或 Markdown。"
             ),
             "parameters": {
                 "type": "object",
@@ -59,6 +63,9 @@ USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36"
 )
+
+ANYSEARCH_BASE_URL = "https://api.anysearch.com"
+ANYSEARCH_CLIENT = "wxbot/1.0"
 
 WEATHER_CODES = {
     0: "晴",
@@ -101,6 +108,59 @@ class WebSearchResult:
     title: str
     url: str
     snippet: str
+    published_at: str = ""
+
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]+")
+_ASCII_WORD_RE = re.compile(r"[a-z0-9]{2,}")
+_DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def _query_signals(query: str) -> set[str]:
+    compact = re.sub(r"\s+", "", query).casefold()
+    signals: set[str] = set()
+    for run in _CJK_RE.findall(compact):
+        for index in range(len(run) - 1):
+            signals.add(run[index : index + 2])
+    for word in _ASCII_WORD_RE.findall(query.casefold()):
+        signals.add(word)
+    return signals
+
+
+def filter_relevant_results(
+    results: list[WebSearchResult], query: str
+) -> list[WebSearchResult]:
+    signals = _query_signals(query)
+    if not signals:
+        return list(results)
+    required = min(2, len(signals))
+    relevant: list[WebSearchResult] = []
+    for result in results:
+        text = re.sub(
+            r"\s+",
+            "",
+            f"{result.title} {result.snippet}".casefold(),
+        )
+        if sum(1 for signal in signals if signal in text) >= required:
+            relevant.append(result)
+    return relevant
+
+
+def _source_domain(url: str) -> str:
+    try:
+        host = urllib.parse.urlparse(url).netloc.lower()
+    except Exception:  # noqa: BLE001 - best effort display only
+        return ""
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+def _short_date(published_at: str) -> str:
+    value = (published_at or "").strip()
+    if _DATE_PREFIX_RE.match(value):
+        return value[:10]
+    return ""
 
 
 def _strip_tags(text: str) -> str:
@@ -223,6 +283,127 @@ def search_web(
     return parse_bing_html(text, max_results=max_results)
 
 
+def _anysearch_error_detail(exc: urllib.error.HTTPError) -> str:
+    try:
+        raw = exc.read(65536).decode("utf-8", errors="replace")
+        data = json.loads(raw)
+    except Exception:
+        return ""
+    if isinstance(data, dict):
+        for key in ("message", "error_message"):
+            value = str(data.get(key) or "").strip()
+            if value:
+                return value
+    return ""
+
+
+def _anysearch_http_error_message(code: int, detail: str) -> str:
+    if code == 402:
+        return (
+            "AnySearch 免费额度已用尽（HTTP 402），"
+            "请配置 ANYSEARCH_API_KEY"
+        )
+    suffix = f"：{detail}" if detail else ""
+    if code in (401, 403):
+        return f"AnySearch 鉴权失败（HTTP {code}）{suffix}"
+    return f"AnySearch 请求失败（HTTP {code}）{suffix}"
+
+
+def _default_anysearch_post(
+    url: str,
+    payload: dict[str, Any],
+    timeout: float,
+    api_key: str,
+) -> str:
+    headers = {
+        "accept": "application/json",
+        "content-type": "application/json",
+        "user-agent": ANYSEARCH_CLIENT,
+        "x-anysearch-client": ANYSEARCH_CLIENT,
+    }
+    key = (api_key or "").strip()
+    if key:
+        headers["authorization"] = f"Bearer {key}"
+    request = urllib.request.Request(
+        url,
+        data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(
+            request, timeout=timeout, context=_ssl_context()
+        ) as response:
+            return response.read(2_000_000).decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        detail = _anysearch_error_detail(exc)
+        raise WebToolError(
+            _anysearch_http_error_message(exc.code, detail)
+        ) from exc
+    except WebToolError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - report as WebToolError
+        raise WebToolError(f"AnySearch 请求失败：{exc}") from exc
+
+
+def parse_anysearch_response(
+    raw: str, max_results: int = 5
+) -> list[WebSearchResult]:
+    try:
+        data = json.loads(raw)
+    except (TypeError, json.JSONDecodeError) as exc:
+        raise WebToolError("AnySearch 返回无效 JSON") from exc
+    if not isinstance(data, dict):
+        raise WebToolError("AnySearch 返回格式错误")
+    code = data.get("code")
+    if code != 0:
+        message = str(data.get("message") or "").strip()
+        raise WebToolError(f"AnySearch 返回错误：{message or code}")
+    body = data.get("data")
+    if not isinstance(body, dict) or not isinstance(
+        body.get("results"), list
+    ):
+        raise WebToolError("AnySearch 返回格式错误")
+    results: list[WebSearchResult] = []
+    for item in body["results"]:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()
+        url = str(item.get("url") or "").strip()
+        if not title or not url.startswith(("http://", "https://")):
+            continue
+        snippet = str(item.get("snippet") or "").strip()
+        if not snippet:
+            snippet = str(item.get("content") or "").strip()[:300]
+        snippet = re.sub(r"\s+", " ", snippet)
+        published_at = str(item.get("published_at") or "").strip()
+        results.append(
+            WebSearchResult(title, url, snippet, published_at)
+        )
+        if len(results) >= max(1, max_results):
+            break
+    return results
+
+
+def search_anysearch(
+    query: str,
+    max_results: int = 5,
+    timeout: float = 8.0,
+    api_key: str = "",
+    base_url: str = ANYSEARCH_BASE_URL,
+    post: Callable[[str, dict[str, Any], float, str], str] | None = None,
+) -> list[WebSearchResult]:
+    query = query.strip()
+    if not query:
+        return []
+    url = f"{base_url.rstrip('/')}/v1/search"
+    payload = {"query": query, "max_results": max(1, max_results)}
+    raw = (post or _default_anysearch_post)(
+        url, payload, timeout, api_key
+    )
+    return parse_anysearch_response(raw, max_results=max_results)
+
+
 def _weather_description(code: Any) -> str:
     try:
         return WEATHER_CODES.get(int(code), f"天气代码 {code}")
@@ -333,30 +514,91 @@ class WebToolbox:
         timeout: float = 8.0,
         logger=None,
         fetch: Callable[[str, float], str] | None = None,
+        provider: str = "anysearch",
+        anysearch_api_key: str = "",
+        anysearch_base_url: str = ANYSEARCH_BASE_URL,
+        anysearch_post: (
+            Callable[[str, dict[str, Any], float, str], str] | None
+        ) = None,
     ) -> None:
         self._max_results = max(1, max_results)
         self._timeout = max(1.0, timeout)
         self._logger = logger
         self._fetch = fetch
+        self._provider = provider
+        self._anysearch_api_key = anysearch_api_key
+        self._anysearch_base_url = anysearch_base_url
+        self._anysearch_post = anysearch_post
 
     def web_search(self, query: str) -> str:
-        try:
-            results = search_web(
-                query,
-                max_results=self._max_results,
-                timeout=self._timeout,
-                fetch=self._fetch,
-            )
-        except Exception as exc:  # noqa: BLE001 - tool errors go back to model
-            if self._logger is not None:
-                self._logger.warning("web_search failed: %s", exc)
-            return f"搜索失败：{exc}"
+        results: list[WebSearchResult] = []
+        anysearch_error: Exception | None = None
+        if self._provider == "anysearch":
+            try:
+                results = search_anysearch(
+                    query,
+                    max_results=self._max_results,
+                    timeout=self._timeout,
+                    api_key=self._anysearch_api_key,
+                    base_url=self._anysearch_base_url,
+                    post=self._anysearch_post,
+                )
+            except Exception as exc:  # noqa: BLE001 - fall back to Bing
+                anysearch_error = exc
+                if self._logger is not None:
+                    self._logger.warning(
+                        "anysearch failed; falling back to bing: %s", exc
+                    )
+                results = []
+            if (
+                not results
+                and anysearch_error is None
+                and self._logger is not None
+            ):
+                self._logger.info(
+                    "anysearch returned no results; falling back to bing"
+                )
+        from_bing = False
         if not results:
+            try:
+                results = search_web(
+                    query,
+                    max_results=self._max_results,
+                    timeout=self._timeout,
+                    fetch=self._fetch,
+                )
+                from_bing = True
+            except Exception as exc:  # noqa: BLE001 - tool errors to model
+                if self._logger is not None:
+                    self._logger.warning("web_search failed: %s", exc)
+                if anysearch_error is not None:
+                    return (
+                        f"搜索失败：{anysearch_error}；"
+                        f"Bing 回退也失败：{exc}"
+                    )
+                return f"搜索失败：{exc}"
+        if from_bing:
+            results = filter_relevant_results(results, query)
+        if not results:
+            if anysearch_error is not None:
+                return f"搜索失败：{anysearch_error}"
             return "没有搜索到相关结果。"
-        lines = [f"搜索：{query}"]
+        lines = [
+            f"搜索：{query}",
+            "（以下是搜索摘要，请用自己的话归纳分析后简短回答，"
+            "不要原样粘贴标题、链接或列表；与问题无关就直说没搜到。）",
+        ]
         for index, result in enumerate(results, start=1):
+            meta_parts: list[str] = []
+            domain = _source_domain(result.url)
+            if domain:
+                meta_parts.append(f"来源：{domain}")
+            date = _short_date(result.published_at)
+            if date:
+                meta_parts.append(date)
+            meta = f"（{'；'.join(meta_parts)}）" if meta_parts else ""
             lines.append(
-                f"{index}. {result.title}\n{result.url}\n{result.snippet}"
+                f"{index}. {result.title}{meta}\n{result.snippet}"
             )
         return "\n".join(lines)
 

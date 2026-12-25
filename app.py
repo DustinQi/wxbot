@@ -21,8 +21,10 @@ from bridge.capture import (
     image_size,
     is_muted_row,
     save_debug_capture,
+    upscale_image,
 )
 from bridge.dedupe import MessageTracker
+from bridge.layout import canonical_sender
 from bridge.monitor import Monitor, MonitorDeps
 from bridge.ocr import recognize
 from bridge.quotes import QuoteResolver, QuoteResolverDeps
@@ -37,6 +39,7 @@ from config import Config, load_config
 from core.chat import ChatService
 from core.collector import ChatCollector
 from core.deepseek import DeepSeekClient
+from core.history_tools import ChatHistoryToolbox
 from core.learning import LearningScheduler, ProfileLearner
 from core.learning_state import LearningState, group_key
 from core.memory import GroupMemory
@@ -44,7 +47,9 @@ from core.profiles import ProfileStore
 from core.prompt import PromptBuilder
 from core.quota import QuotaStore
 from core.roster import load_roster, render_roster
+from core.search_gate import needs_web_search
 from core.style import StyleLearner
+from core.tool_router import ToolRouter
 from core.web_tools import WebToolbox
 from logging_setup import setup_logging
 
@@ -471,49 +476,10 @@ def build_ocr(config: Config, logger):
 def build_monitor(
     config: Config, logger
 ) -> tuple[Monitor, LearningScheduler | None]:
-    tool_executor = None
-    if config.web_search_enabled:
-        toolbox = WebToolbox(
-            max_results=config.web_search_max_results,
-            timeout=config.web_search_timeout_seconds,
-            logger=logger,
-        )
-        tool_executor = toolbox.execute
-    client = DeepSeekClient(
-        api_key=config.deepseek_api_key,
-        model=config.deepseek_model,
-        base_url=config.deepseek_base_url,
-        timeout_s=45.0,
-        max_attempts=3,
-        logger=logger,
-        tool_executor=tool_executor,
-        max_tool_rounds=config.web_search_max_rounds,
-    )
     profile_store = ProfileStore(
         config.profile_dir,
         config.profile_max_facts,
         config.profile_max_chars,
-        logger=logger,
-    )
-    chat = ChatService(
-        client=client,
-        memory=GroupMemory(
-            config.max_history_rounds, config.expire_minutes
-        ),
-        prompt_builder=PromptBuilder(
-            persona=load_persona(config),
-            base_rules=load_system_prompt(),
-            style_provider=lambda group: load_style_profile(
-                config, group
-            ),
-            profile_store=profile_store,
-            max_chars=config.prompt_max_chars,
-            roster_provider=lambda group: render_roster(
-                load_roster(config.roster_dir, group),
-                profile_store.load(group).get("members", {}),
-            ),
-        ),
-        error_notice_in_group=config.error_notice_in_group,
         logger=logger,
     )
     collector = None
@@ -534,6 +500,70 @@ def build_monitor(
         logger.info(
             "chat collector enabled; cleanup runs with weekly learning"
         )
+    web_toolbox = None
+    if config.web_search_enabled:
+        web_toolbox = WebToolbox(
+            max_results=config.web_search_max_results,
+            timeout=config.web_search_timeout_seconds,
+            logger=logger,
+            provider=config.web_search_provider,
+            anysearch_api_key=config.anysearch_api_key,
+            anysearch_base_url=config.anysearch_base_url,
+        )
+    history_toolbox = None
+    if collector is not None and config.chat_history_enabled:
+        history_toolbox = ChatHistoryToolbox(
+            collector,
+            max_hours=config.chat_history_max_hours,
+            max_chars=config.chat_history_max_chars,
+            logger=logger,
+        )
+    tool_router = ToolRouter(
+        web=web_toolbox, history=history_toolbox
+    )
+    tool_executor = (
+        tool_router.execute if tool_router.enabled else None
+    )
+    tool_schemas = (
+        tool_router.schemas if tool_executor is not None else ()
+    )
+    client = DeepSeekClient(
+        api_key=config.deepseek_api_key,
+        model=config.deepseek_model,
+        base_url=config.deepseek_base_url,
+        timeout_s=45.0,
+        max_attempts=3,
+        logger=logger,
+        tool_executor=tool_executor,
+        tool_schemas=tool_schemas,
+        max_tool_rounds=config.web_search_max_rounds,
+    )
+    chat = ChatService(
+        client=client,
+        memory=GroupMemory(
+            config.max_history_rounds, config.expire_minutes
+        ),
+        prompt_builder=PromptBuilder(
+            persona=load_persona(config),
+            base_rules=load_system_prompt(),
+            style_provider=lambda group: load_style_profile(
+                config, group
+            ),
+            profile_store=profile_store,
+            max_chars=config.prompt_max_chars,
+            roster_provider=lambda group: render_roster(
+                load_roster(config.roster_dir, group),
+                profile_store.load(group).get("members", {}),
+            ),
+            chat_history_enabled=history_toolbox is not None,
+            style_imitate_users=config.style_imitate_users,
+        ),
+        error_notice_in_group=config.error_notice_in_group,
+        logger=logger,
+        web_search_gate=(
+            needs_web_search if web_toolbox is not None else None
+        ),
+    )
     quota = QuotaStore(
         path=config.quota_file,
         daily_limit=config.member_daily_limit,
@@ -594,6 +624,17 @@ def build_monitor(
             logger=logger,
         )
     )
+    def resolve_sender(group: str, sender: str) -> str:
+        members = profile_store.load(group).get("members", {})
+        known = [
+            *config.primary_users,
+            config.bot_nickname,
+            *config.bot_nickname_aliases,
+            *members.keys(),
+            *load_roster(config.roster_dir, group),
+        ]
+        return canonical_sender(sender, known)
+
     deps = MonitorDeps(
         capture=lambda: capture_current_window(logger),
         ocr=build_ocr(config, logger),
@@ -611,6 +652,9 @@ def build_monitor(
         focus_chat=focus_chat_cb,
         quote_resolver=quote_resolver,
         quote_row_checker=build_quote_row_checker,
+        sender_resolver=resolve_sender,
+        crop_image=crop_image,
+        scale_image=upscale_image,
     )
     monitor = Monitor(deps)
     scheduler = None

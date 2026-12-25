@@ -8,7 +8,9 @@ from typing import Any
 from bridge.layout import (
     INPUT_AREA_RATIO,
     OUTGOING_MIN_X_RATIO,
+    PLACEHOLDER_SENDER,
     TITLE_HEIGHT_RATIO,
+    is_mentionable_sender,
     normalize_sender,
     normalize_text,
     sender_matches,
@@ -19,6 +21,8 @@ from bridge.window import WindowInfo, image_to_screen
 
 SEND_BUTTON_ATTEMPTS = 3
 SEND_BUTTON_RETRY_SLEEP_S = 0.2
+QUOTE_CONFIRM_PROBE_CHARS = 12
+QUOTE_CARD_CLOSE_OFFSET = 40.0
 
 
 @dataclass
@@ -226,7 +230,7 @@ def _input_has_text(
     chat_width = image_width - chat_left
     threshold = chat_left + OUTGOING_MIN_X_RATIO * chat_width
     for row in rows:
-        if row.x >= threshold:
+        if row.x < chat_left or row.x >= threshold:
             continue
         if prefix in normalize_text(row.text):
             return True
@@ -244,6 +248,67 @@ def verify_sent(
         rows, text, image_width, image_height, chat_pane_x_ratio
     ) and not _input_has_text(
         rows, text, image_width, image_height, chat_pane_x_ratio
+    )
+
+
+def _input_area_rows(
+    rows: Sequence[OcrRow], image_height: int
+) -> list[OcrRow]:
+    threshold = image_height * INPUT_AREA_RATIO
+    return sorted(
+        (row for row in rows if row.y > threshold and row.text.strip()),
+        key=lambda row: (row.y, row.x),
+    )
+
+
+def quote_card_confirmed(
+    rows: Sequence[OcrRow],
+    image_height: int,
+    quote: QuoteTarget,
+) -> bool:
+    input_rows = _input_area_rows(rows, image_height)
+    if not input_rows:
+        return False
+    first_line = normalize_text(quote.text.split("\n")[0])
+    if not first_line:
+        return False
+    joined = "".join(normalize_text(row.text) for row in input_rows)
+    probe = first_line[:QUOTE_CONFIRM_PROBE_CHARS]
+    if not probe or probe not in joined:
+        return False
+    sender_key = normalize_sender(quote.sender)
+    if not sender_key or sender_key == PLACEHOLDER_SENDER:
+        return True
+    for row in input_rows:
+        split = split_quote_label(row.text)
+        if split is None:
+            continue
+        if sender_matches(quote.sender, split[0]):
+            return True
+    return False
+
+
+def find_quote_card_row(
+    rows: Sequence[OcrRow], image_height: int
+) -> OcrRow | None:
+    for row in _input_area_rows(rows, image_height):
+        if split_quote_label(row.text) is not None:
+            return row
+    return None
+
+
+def quote_card_close_point(
+    window: WindowInfo,
+    row: OcrRow,
+    image_width: int,
+    image_height: int,
+) -> tuple[float, float]:
+    return image_to_screen(
+        window,
+        row.x + row.w + QUOTE_CARD_CLOSE_OFFSET,
+        row.y + row.h / 2,
+        image_width,
+        image_height,
     )
 
 
@@ -318,24 +383,17 @@ class Sender:
         quote_image = deps.capture_region(window)
         quote_rows = deps.ocr(quote_image)
         quote_width, quote_height = deps.image_size(quote_image)
-        first_line = normalize_text(quote.text.split("\n")[0])
-        sender_key = normalize_sender(quote.sender)
-        quoted = False
-        for row in quote_rows:
-            if row.y <= quote_height * INPUT_AREA_RATIO:
-                continue
-            normalized_row = normalize_text(row.text)
-            if not first_line or first_line not in normalized_row:
-                continue
-            if not sender_key or sender_key == "群成员":
-                quoted = True
-                break
-            split = split_quote_label(row.text)
-            observed_sender = split[0] if split else row.text
-            if sender_matches(quote.sender, observed_sender):
-                quoted = True
-                break
+        quoted = quote_card_confirmed(
+            quote_rows, quote_height, quote
+        )
         if not quoted:
+            card_row = find_quote_card_row(quote_rows, quote_height)
+            if card_row is not None:
+                close_x, close_y = quote_card_close_point(
+                    window, card_row, quote_width, quote_height
+                )
+                deps.click(close_x, close_y)
+                deps.sleep(0.3)
             deps.press_escape()
             deps.sleep(0.3)
             self._warn("quote block not confirmed; falling back")
@@ -434,7 +492,7 @@ class Sender:
                 deps.quote_mode == "native" and deps.quote_fallback_mention
             ):
                 sender = quote.sender.strip()
-                if sender:
+                if is_mentionable_sender(sender):
                     text = f"@{sender} {text}"
 
         return self._send_prepared(text, quoted, window)

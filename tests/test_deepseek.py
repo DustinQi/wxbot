@@ -203,7 +203,7 @@ def test_tool_call_loop_returns_final_content():
     factory = FakeFactory([first, second])
     executed = []
 
-    def executor(name, arguments):
+    def executor(name, arguments, context):
         executed.append((name, arguments))
         return "1. 上海天气预报\nhttps://example.com/weather\n上海今天阴"
 
@@ -230,7 +230,7 @@ def test_tool_failure_is_reported_back_to_model():
     second = FakeResponse("天气查询暂时失败。")
     factory = FakeFactory([first, second])
 
-    def executor(name, arguments):
+    def executor(name, arguments, context):
         raise RuntimeError("boom")
 
     client = DeepSeekClient(
@@ -244,6 +244,40 @@ def test_tool_failure_is_reported_back_to_model():
     assert client.reply(MESSAGES) == "天气查询暂时失败。"
     tool_message = factory.client.chat.completions.calls[1]["messages"][-1]
     assert "工具执行失败" in tool_message["content"]
+
+
+def test_tool_call_loop_passes_context_to_executor():
+    call = FakeToolCall("call_1", "get_chat_history", '{"hours": 1}')
+    first = FakeToolResponse(FakeToolMessage(None, [call]))
+    second = FakeResponse("今天群里在聊装修。")
+    factory = FakeFactory([first, second])
+    executed = []
+
+    def executor(name, arguments, context):
+        executed.append((name, arguments, context))
+        return "10:00 张三：在聊装修"
+
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-chat",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+        tool_executor=executor,
+    )
+    assert (
+        client.reply(
+            MESSAGES, tool_context={"group": "家庭群", "sender": "张三"}
+        )
+        == "今天群里在聊装修。"
+    )
+    assert executed == [
+        (
+            "get_chat_history",
+            {"hours": 1},
+            {"group": "家庭群", "sender": "张三"},
+        )
+    ]
 
 
 def test_multimodal_content_list_is_passed_through():
@@ -269,3 +303,70 @@ def test_multimodal_content_list_is_passed_through():
     ]
     assert client.reply(messages) == "好的"
     assert factory.client.chat.completions.calls[0]["messages"] == messages
+
+
+def _tool_schemas():
+    return [
+        {"type": "function", "function": {"name": "web_search"}},
+        {"type": "function", "function": {"name": "get_weather"}},
+    ]
+
+
+def test_allowed_tools_filters_schemas_and_blocks_unlisted_tool():
+    call = FakeToolCall("call_1", "web_search", '{"query": "随便问问"}')
+    first = FakeToolResponse(FakeToolMessage(None, [call]))
+    second = FakeResponse("这题不用搜。")
+    factory = FakeFactory([first, second])
+    executed = []
+
+    def executor(name, arguments, context):
+        executed.append(name)
+        return "should not run"
+
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-chat",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+        tool_executor=executor,
+        tool_schemas=_tool_schemas(),
+    )
+    assert (
+        client.reply(
+            MESSAGES, allowed_tools={"get_weather", "get_chat_history"}
+        )
+        == "这题不用搜。"
+    )
+    assert executed == []
+    first_call = factory.client.chat.completions.calls[0]
+    assert [
+        schema["function"]["name"] for schema in first_call["tools"]
+    ] == ["get_weather"]
+    tool_message = factory.client.chat.completions.calls[1]["messages"][-1]
+    assert "工具未启用" in tool_message["content"]
+
+
+def test_allowed_tools_with_no_matching_schemas_skips_tool_offer():
+    factory = FakeFactory([FakeResponse("直接回答")])
+    executed = []
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-chat",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+        tool_executor=lambda name, arguments, context: executed.append(
+            name
+        )
+        or "x",
+        tool_schemas=[
+            {"type": "function", "function": {"name": "web_search"}}
+        ],
+    )
+    assert (
+        client.reply(MESSAGES, allowed_tools={"get_weather"})
+        == "直接回答"
+    )
+    assert "tools" not in factory.client.chat.completions.calls[0]
+    assert executed == []

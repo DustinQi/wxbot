@@ -3,22 +3,29 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 from bridge.actions import QuoteTarget
 from bridge.dedupe import MessageTracker
 from bridge.layout import (
+    PLACEHOLDER_SENDER,
     group_allowed,
     mentions_bot,
     normalize_text,
     parse_group_title,
     parse_messages,
+    pick_sender_label,
     preview_is_stale,
+    sender_is_bot,
     sidebar_preview,
 )
 from bridge.models import OcrRow, ParsedQuote
 from config import Config
 from transport.base import Message, QuotedMessage
+
+
+SENDER_RECOVERY_SCALE = 2.0
 
 
 class VisualTransport:
@@ -41,6 +48,10 @@ class VisualTransport:
         quote_resolver: Any | None = None,
         quote_row_checker: Callable[[Any], Callable[[OcrRow], bool]]
         | None = None,
+        sender_resolver: Callable[[str, str], str] | None = None,
+        crop_image: Callable[[Any, float, float, float, float], Any]
+        | None = None,
+        scale_image: Callable[[Any, float], Any] | None = None,
     ) -> None:
         self._capture = capture
         self._ocr = ocr
@@ -54,6 +65,9 @@ class VisualTransport:
         self._focus_chat = focus_chat
         self._quote_resolver = quote_resolver
         self._quote_row_checker = quote_row_checker
+        self._sender_resolver = sender_resolver
+        self._crop_image = crop_image
+        self._scale_image = scale_image
         self._current_group: str | None = None
         self._saw_allowed_group = False
         self._last_focus_at: float | None = None
@@ -66,6 +80,78 @@ class VisualTransport:
     @property
     def active_group(self) -> str | None:
         return self._current_group
+
+    def _canonical_sender(self, group: str, sender: str) -> str:
+        if self._sender_resolver is None or not sender.strip():
+            return sender
+        try:
+            resolved = self._sender_resolver(group, sender)
+        except Exception:
+            self._logger.exception(
+                "sender resolver failed; using raw name"
+            )
+            return sender
+        return resolved or sender
+
+    def _quote_targets_bot(
+        self, group: str, quote: ParsedQuote | None
+    ) -> bool:
+        if quote is None:
+            return False
+        sender = self._canonical_sender(group, quote.sender)
+        return sender_is_bot(
+            sender,
+            self._config.bot_nickname,
+            self._config.bot_nickname_aliases,
+        )
+
+    def _recover_sender(
+        self,
+        image: Any,
+        message: Any,
+        width: int,
+        height: int,
+    ) -> str | None:
+        if self._crop_image is None:
+            return None
+        chat_left = width * self._config.chat_pane_x_ratio
+        x0 = max(chat_left, message.x - 80)
+        x1 = min(float(width), message.x + 300)
+        y0 = max(0.0, message.y - 90)
+        y1 = min(float(height), message.y - 2)
+        if x1 <= x0 or y1 <= y0:
+            return None
+        scale = (
+            SENDER_RECOVERY_SCALE
+            if self._scale_image is not None
+            else 1.0
+        )
+        try:
+            cropped = self._crop_image(
+                image, x0, y0, x1 - x0, y1 - y0
+            )
+            if scale != 1.0:
+                cropped = self._scale_image(cropped, scale)
+            rows = self._ocr(cropped)
+        except Exception as exc:
+            self._logger.warning("sender recovery failed: %s", exc)
+            return None
+        translated = [
+            replace(
+                row,
+                x=row.x / scale + x0,
+                y=row.y / scale + y0,
+                w=row.w / scale,
+                h=row.h / scale,
+            )
+            for row in rows
+        ]
+        return pick_sender_label(
+            translated,
+            bubble_x=message.x,
+            bubble_y=message.y,
+            bubble_h=message.h,
+        )
 
     def _maybe_focus(self) -> None:
         if self._focus_chat is None or self._saw_allowed_group:
@@ -153,10 +239,14 @@ class VisualTransport:
         )
         has_actionable_mention = any(
             message.direction == "in"
-            and mentions_bot(
-                message.text,
-                config.bot_nickname,
-                config.bot_nickname_aliases,
+            and not self._tracker.is_seen(message)
+            and (
+                mentions_bot(
+                    message.text,
+                    config.bot_nickname,
+                    config.bot_nickname_aliases,
+                )
+                or self._quote_targets_bot(title, message.quote)
             )
             for message in messages
         )
@@ -221,24 +311,43 @@ class VisualTransport:
         for message in self._tracker.observe(messages):
             if message.direction != "in":
                 continue
+            if message.sender == PLACEHOLDER_SENDER:
+                recovered = self._recover_sender(
+                    image, message, width, height
+                )
+                if recovered:
+                    self._logger.info(
+                        "recovered sender=%s for message at y=%.0f",
+                        recovered,
+                        message.y,
+                    )
+                    message = replace(message, sender=recovered)
+            sender = self._canonical_sender(title, message.sender)
             is_at_me = mentions_bot(
                 message.text,
                 config.bot_nickname,
                 config.bot_nickname_aliases,
-            )
+            ) or self._quote_targets_bot(title, message.quote)
             quote = None
             if is_at_me and message.quote is not None:
                 quote = self._resolve_quote(
                     message.quote, image, rows
                 )
+                if quote is not None:
+                    quote = replace(
+                        quote,
+                        sender=self._canonical_sender(
+                            title, quote.sender
+                        ),
+                    )
             result.append(
                 Message(
                     group=message.group,
-                    sender=message.sender,
+                    sender=sender,
                     text=message.text,
                     is_at_me=is_at_me,
                     msg_ref=QuoteTarget(
-                        message.sender, message.text, message.y
+                        sender, message.text, message.y
                     ),
                     quote=quote,
                 )

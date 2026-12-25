@@ -38,6 +38,99 @@ def test_build_monitor_returns_monitor_and_scheduler(tmp_path, monkeypatch):
     assert scheduler is None
 
 
+def test_build_monitor_wires_web_search_gate(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {**BASE, "LEARNING_ENABLED": "false"}
+    )
+    monitor, _ = build_monitor(
+        config, logging.getLogger("test")
+    )
+    chat = monitor._deps.chat
+    assert chat._web_search_gate is not None
+    disabled = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "false",
+            "WEB_SEARCH_ENABLED": "false",
+        }
+    )
+    disabled_monitor, _ = build_monitor(
+        disabled, logging.getLogger("test")
+    )
+    assert disabled_monitor._deps.chat._web_search_gate is None
+
+
+def test_build_monitor_wires_web_search_provider(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "false",
+            "WEB_SEARCH_PROVIDER": "bing",
+            "ANYSEARCH_API_KEY": "as_sk_test",
+            "ANYSEARCH_BASE_URL": "https://api.example.com",
+        }
+    )
+    monitor, _ = build_monitor(
+        config, logging.getLogger("test")
+    )
+    chat = monitor._deps.chat
+    router = chat._client._tool_executor.__self__
+    web = router._web
+    assert web._provider == "bing"
+    assert web._anysearch_api_key == "as_sk_test"
+    assert web._anysearch_base_url == "https://api.example.com"
+
+
+def test_build_monitor_wires_chat_history_tool(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "true",
+            "CHAT_HISTORY_MAX_HOURS": "12",
+        }
+    )
+    monitor, _ = build_monitor(
+        config, logging.getLogger("test")
+    )
+    chat = monitor._deps.chat
+    schemas = chat._client._tool_schemas
+    history = [
+        schema
+        for schema in schemas
+        if schema["function"]["name"] == "get_chat_history"
+    ]
+    assert len(history) == 1
+    hours_desc = history[0]["function"]["parameters"][
+        "properties"
+    ]["hours"]["description"]
+    assert "12" in hours_desc
+    prompt = chat._prompt_builder.build("bot-test", "DustinQ")
+    assert "get_chat_history" in prompt
+
+
+def test_build_monitor_omits_chat_history_when_disabled(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {**BASE, "LEARNING_ENABLED": "true", "CHAT_HISTORY_ENABLED": "false"}
+    )
+    monitor, _ = build_monitor(
+        config, logging.getLogger("test")
+    )
+    chat = monitor._deps.chat
+    names = {
+        schema["function"]["name"]
+        for schema in chat._client._tool_schemas
+    }
+    assert "get_chat_history" not in names
+    prompt = chat._prompt_builder.build("bot-test", "DustinQ")
+    assert "get_chat_history" not in prompt
+
+
 def test_switch_chat_and_back_clicks_fallback_then_group(monkeypatch):
     import app as app_module
     from bridge.models import OcrRow
@@ -280,3 +373,13 @@ def test_build_monitor_wires_quote_resolver_and_row_checker(tmp_path, monkeypatc
     monitor, _ = build_monitor(config, logging.getLogger("test"))
     assert isinstance(monitor._transport._quote_resolver, app_module.QuoteResolver)
     assert monitor._transport._quote_row_checker is app_module.build_quote_row_checker
+
+
+def test_build_monitor_wires_sender_canonicalization(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = load_config({**BASE, "LEARNING_ENABLED": "false"})
+    monitor, _ = build_monitor(config, logging.getLogger("test"))
+    resolve = monitor._transport._sender_resolver
+    assert resolve is not None
+    assert resolve("bot-test", "DustinO") == "DustinQ"
+    assert resolve("bot-test", "陌生人") == "陌生人"

@@ -42,6 +42,11 @@ class MonitorDeps:
     quote_row_checker: (
         Callable[[Any], Callable[[OcrRow], bool]] | None
     ) = None
+    sender_resolver: Callable[[str, str], str] | None = None
+    crop_image: (
+        Callable[[Any, float, float, float, float], Any] | None
+    ) = None
+    scale_image: Callable[[Any, float], Any] | None = None
 
 
 class Monitor:
@@ -60,6 +65,9 @@ class Monitor:
             focus_chat=deps.focus_chat,
             quote_resolver=deps.quote_resolver,
             quote_row_checker=deps.quote_row_checker,
+            sender_resolver=deps.sender_resolver,
+            crop_image=deps.crop_image,
+            scale_image=deps.scale_image,
         )
         self._runtime = BotRuntime(
             transport=self._transport,

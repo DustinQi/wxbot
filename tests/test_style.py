@@ -10,6 +10,7 @@ from core.style import (
     distill_style,
     parse_corpus,
     parse_group_corpus,
+    select_imitate_messages,
 )
 
 BASE = {
@@ -117,7 +118,27 @@ def test_distill_style_prompt_is_group_language_reference():
     assert "群聊近况" in system
     assert "装修" in system
     assert "不猜测" in system
-    assert "隐私" in system
+    assert "不写健康" not in system
+    assert "健康/财务" not in system
+
+
+def test_distill_style_prompt_removes_sensitive_topic_filter():
+    client = FakeClient("参考")
+    distill_style(client, ["群友甲：今天吃啥"], 100)
+    system = client.calls[0][0]["content"]
+    assert "健康、财务、政治" not in system
+    assert "宗教、性取向" not in system
+    assert "真实姓名、住址、联系方式" not in system
+
+
+def test_distill_style_prompt_allows_large_scale_but_not_targeted_insults():
+    client = FakeClient("参考")
+    distill_style(client, ["群友甲：今天吃啥"], 100)
+    system = client.calls[0][0]["content"]
+    assert "亲密朋友" in system
+    assert "尺度" in system
+    assert "针对性" in system
+    assert "不要提炼针对外貌" not in system
 
 
 def test_distill_style_prompt_keeps_persona_identity():
@@ -127,6 +148,74 @@ def test_distill_style_prompt_keeps_persona_identity():
     assert "不要把「小齐哥」描述为机器人" in system
     assert "AI 或助手" in system
     assert "聊天机器人" not in system
+
+
+def test_distill_style_includes_imitate_style_section_and_samples():
+    client = FakeClient("参考")
+    distill_style(
+        client,
+        ["群友甲：今天吃啥", "DustinQ：别搞", "DustinQ：歇鸡"],
+        100,
+    )
+    system = client.calls[0][0]["content"]
+    user = client.calls[0][1]["content"]
+    assert "## DustinQ 语言风格" in system
+    assert "口头禅" in system
+    assert "语气" in system
+    assert "模仿对象发言样本" in user
+    assert "DustinQ：别搞" in user
+    assert "DustinQ：歇鸡" in user
+
+
+def test_select_imitate_messages_filters_by_user():
+    msgs = [
+        "群友甲：hi",
+        "DustinQ：别搞",
+        "我看你们熄：收到",
+        "DustinQ：多行\n第二行",
+    ]
+    assert select_imitate_messages(msgs, ["DustinQ"]) == [
+        "DustinQ：别搞",
+        "DustinQ：多行\n第二行",
+    ]
+
+
+def test_distill_style_no_imitate_samples_marks_insufficient():
+    client = FakeClient("参考")
+    distill_style(client, ["群友甲：今天吃啥"], 100)
+    assert "样本不足" in client.calls[0][1]["content"]
+
+
+def test_style_learner_passes_imitate_samples(tmp_path):
+    learner, collector, state, client, _ = make_learner(tmp_path)
+    collector.append(
+        "g", "群友甲", "今天吃啥", ts=datetime(2026, 12, 13, 20, 0)
+    )
+    collector.append(
+        "g", "DustinQ", "别搞", ts=datetime(2026, 12, 13, 20, 1)
+    )
+    state.update_group("g", warmup_complete=True)
+    assert learner.run_once("g", *WINDOW, force=True) is True
+    system = client.calls[0][0]["content"]
+    user = client.calls[0][1]["content"]
+    assert "## DustinQ 语言风格" in system
+    assert "DustinQ：别搞" in user
+
+
+def test_style_learner_respects_configured_imitate_user(tmp_path):
+    learner, collector, state, client, _ = make_learner(
+        tmp_path, env={"STYLE_IMITATE_USERS": "群友甲"}
+    )
+    collector.append(
+        "g", "群友甲", "走起", ts=datetime(2026, 12, 13, 20, 0)
+    )
+    state.update_group("g", warmup_complete=True)
+    assert learner.run_once("g", *WINDOW, force=True) is True
+    system = client.calls[0][0]["content"]
+    user = client.calls[0][1]["content"]
+    assert "## 群友甲 语言风格" in system
+    assert "模仿对象发言样本（群友甲）" in user
+    assert "群友甲：走起" in user
 
 
 def test_style_learner_includes_all_group_members(tmp_path):

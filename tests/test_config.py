@@ -89,7 +89,7 @@ def test_profile_config_defaults():
 def test_prompt_config_defaults():
     cfg = load_config(BASE)
     assert cfg.persona_path == "prompts/persona.md"
-    assert cfg.prompt_max_chars == 3000
+    assert cfg.prompt_max_chars == 5000
 
 
 def test_style_config_defaults():
@@ -100,6 +100,16 @@ def test_style_config_defaults():
     assert cfg.style_refresh_days == 7
     assert cfg.style_min_new_messages == 50
     assert cfg.style_corpus_max_chars == 100000
+    assert cfg.style_imitate_users == ("DustinQ",)
+
+
+def test_style_imitate_users_can_be_configured():
+    cfg = load_config(
+        {**BASE, "STYLE_IMITATE_USERS": " DustinQ , 我看你们熄 "}
+    )
+    assert cfg.style_imitate_users == ("DustinQ", "我看你们熄")
+    cfg_empty = load_config({**BASE, "STYLE_IMITATE_USERS": ""})
+    assert cfg_empty.style_imitate_users == ("DustinQ",)
 
 
 def test_learning_check_seconds_default():
@@ -113,8 +123,55 @@ def test_web_search_config_defaults():
     assert cfg.web_search_max_results == 5
     assert cfg.web_search_timeout_seconds == 8
     assert cfg.web_search_max_rounds == 3
+    assert cfg.web_search_provider == "anysearch"
+    assert cfg.anysearch_api_key == ""
+    assert cfg.anysearch_base_url == "https://api.anysearch.com"
+    assert cfg.chat_history_enabled is True
+    assert cfg.chat_history_max_hours == 24
+    assert cfg.chat_history_max_chars == 8000
     assert cfg.refresh_chat_on_stale is True
     assert cfg.refresh_fallback_chat == "DustinQ"
+
+
+def test_web_search_provider_config():
+    cfg = load_config(
+        {
+            **BASE,
+            "WEB_SEARCH_PROVIDER": " Bing ",
+            "ANYSEARCH_API_KEY": " as_sk_test ",
+            "ANYSEARCH_BASE_URL": "https://api.example.com/",
+        }
+    )
+    assert cfg.web_search_provider == "bing"
+    assert cfg.anysearch_api_key == "as_sk_test"
+    assert cfg.anysearch_base_url == "https://api.example.com/"
+    with pytest.raises(ConfigError):
+        load_config({**BASE, "WEB_SEARCH_PROVIDER": "bogus"})
+
+
+def test_chat_history_config_validation():
+    cfg = load_config(
+        {
+            **BASE,
+            "CHAT_HISTORY_ENABLED": "false",
+            "CHAT_HISTORY_MAX_HOURS": "72",
+            "CHAT_HISTORY_MAX_CHARS": "3000",
+        }
+    )
+    assert cfg.chat_history_enabled is False
+    assert cfg.chat_history_max_hours == 72
+    assert cfg.chat_history_max_chars == 3000
+    for env in (
+        {"CHAT_HISTORY_MAX_HOURS": "0"},
+        {"CHAT_HISTORY_MAX_HOURS": "169"},
+        {"CHAT_HISTORY_MAX_HOURS": "x"},
+        {"CHAT_HISTORY_MAX_CHARS": "100"},
+        {"CHAT_HISTORY_MAX_CHARS": "8001"},
+        {"CHAT_HISTORY_MAX_CHARS": "x"},
+        {"CHAT_HISTORY_ENABLED": "maybe"},
+    ):
+        with pytest.raises(ConfigError):
+            load_config({**BASE, **env})
 
 
 def test_auto_focus_chat_config():

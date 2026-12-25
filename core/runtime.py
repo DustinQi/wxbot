@@ -6,13 +6,22 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from bridge.layout import normalize_text, strip_bot_mentions
+from bridge.layout import (
+    is_mentionable_sender,
+    normalize_text,
+    strip_bot_mentions,
+)
 from config import Config
 from core.chat import ChatService
 from core.collector import ChatCollector
 from core.quota import QUOTA_NOTICE, QuotaStore
 from core.split import split_reply
 from transport.base import Message, Transport
+
+EMPTY_MENTION_PROMPT = (
+    "（只@了你，没说想干嘛；主动问一下我想干嘛，"
+    "简短一句，用你平时的语言风格）"
+)
 
 
 @dataclass(frozen=True)
@@ -51,11 +60,14 @@ class BotRuntime:
                 return self._transport.send_quote(
                     message.group, message.msg_ref, text
                 )
-            if config.quote_fallback_mention and message.sender.strip():
-                text = f"@{message.sender} {text}"
+            sender = message.sender.strip()
+            if config.quote_fallback_mention and is_mentionable_sender(
+                sender
+            ):
+                text = f"@{sender} {text}"
         elif config.quote_mode == "text":
             sender = message.sender.strip()
-            if sender:
+            if is_mentionable_sender(sender):
                 text = f"@{sender} {text}"
         return self._transport.send_text(message.group, text)
 
@@ -100,9 +112,10 @@ class BotRuntime:
             )
             if not normalize_text(cleaned) and message.quote is None:
                 self._logger.info(
-                    "ignoring empty mention from %s", message.sender
+                    "empty mention from %s; asking intent",
+                    message.sender,
                 )
-                continue
+                cleaned = EMPTY_MENTION_PROMPT
             if self._quota is not None:
                 decision = self._quota.check_and_consume(
                     message.group, message.sender
