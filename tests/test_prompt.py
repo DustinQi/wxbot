@@ -224,3 +224,67 @@ def test_prompt_omits_chat_history_hint_by_default(tmp_path):
         "你是小齐哥", "简洁", lambda group: "", store
     )
     assert "get_chat_history" not in builder.build("家庭群", "张三")
+
+
+def test_prompt_includes_native_web_tool_hints_when_enabled(tmp_path):
+    store = make_store(tmp_path)
+    builder = PromptBuilder(
+        "你是小齐哥",
+        "规则",
+        lambda group: "",
+        store,
+        native_web_tools_enabled=True,
+    )
+    prompt = builder.build("家庭群", "张三")
+    assert "deepseek_web_search" in prompt
+    assert "deepseek_read_url" in prompt
+    assert "先调用 deepseek_read_url 读取再回答" in prompt
+    assert "根据搜索结果回答" in prompt
+    assert "本轮已开启深度思考模式" in prompt
+    assert "deepseek_web_search 多步检索核实" in prompt
+
+
+def test_prompt_omits_native_read_url_hint_by_default(tmp_path):
+    store = make_store(tmp_path)
+    builder = PromptBuilder(
+        "你是小齐哥",
+        "规则",
+        lambda group: "",
+        store,
+    )
+    prompt = builder.build("家庭群", "张三")
+    assert "web_search" in prompt
+    assert "deepseek_web_search" not in prompt
+    assert "deepseek_read_url" not in prompt
+
+
+def test_prompt_includes_emoji_and_wechat_face_guidance(tmp_path):
+    store = make_store(tmp_path)
+    builder = PromptBuilder(
+        "你是小齐哥",
+        "规则",
+        lambda group: "",
+        store,
+        emoji_enabled=True,
+        emoji_max_per_reply=2,
+    )
+    prompt = builder.build("家庭群", "张三")
+    assert "Unicode emoji" in prompt
+    assert "[微笑][捂脸][旺柴]" in prompt
+    assert "整条回复合计最多 2 个" in prompt
+    assert "不要编造不存在的代码" in prompt
+
+
+def test_prompt_forbids_emoji_when_disabled(tmp_path):
+    store = make_store(tmp_path)
+    builder = PromptBuilder(
+        "你是小齐哥",
+        "规则",
+        lambda group: "",
+        store,
+        emoji_enabled=False,
+        emoji_max_per_reply=3,
+    )
+    prompt = builder.build("家庭群", "张三")
+    assert "不要使用任何 Unicode emoji 或微信内置黄脸代码" in prompt
+    assert "整条回复合计最多" not in prompt

@@ -84,9 +84,105 @@ _STRONG_QUERY_RE = re.compile(
     r"几点(?:开始|开赛|开打|打|开)"
 )
 
+_DEEP_CANDIDATE_PATTERN = (
+    r"(?:"
+    r"深度思考|深入思考|深度地思考|深入地思考|深度推理|深度分析|深入分析|"
+    r"深度研究|深入研究|深度调研|调研深入|深度研判|深度剖析|深入剖析|"
+    r"深层分析|深度挖掘|深度求解|深思熟虑|充分论证|严谨推理|严谨分析|"
+    r"认真思考|仔细思考|认真分析|仔细分析|系统分析|仔细研究|仔细推敲|"
+    r"深入推敲|深入论证|"
+    r"好好想(?:一想|想)|认真想(?:一想|想)|仔细想(?:一想|想)|"
+    r"多想一步|多想想|多想一下|多想一层|想深一点|想得深一点|"
+    r"往深了想|往深处想|"
+    r"deep thought|deep think(?:ing)?|think deeply|think hard|"
+    r"think carefully|reason carefully|reason step by step|"
+    r"think step[- ]by[- ]step|deep dive|dive deep|think it through|"
+    r"deep(?:ly)? analy(?:sis|ze|se)|thorough(?:ly)? analy(?:sis|ze|se)|"
+    r"analyze deeply"
+    r")"
+)
+_DEEP_CANDIDATE_RE = re.compile(_DEEP_CANDIDATE_PATTERN)
+_DEEP_SELF_STATEMENT_RE = re.compile(
+    r"(?:^|[，。！？,.!?；;：:\s])"
+    r"(?:我|他|她|他们|她们|大家|别人)"
+    r"(?:自己|也|又|昨晚|昨天|刚才|刚刚|之前|以前|一直|早就|已经|先|再|"
+    r"只|就|都|真的|确实|在|正在|有){0,4}\s*"
+    + _DEEP_CANDIDATE_PATTERN
+)
+_DEEP_PAST_AFTER_RE = re.compile(
+    _DEEP_CANDIDATE_PATTERN + r"(?:了|过|着)(?:一下|一番|一会儿|一会)?"
+)
+_DEEP_DISABLE_BEFORE_RE = re.compile(
+    r"(?:"
+    r"不用|不要|不需要|不必|无需|没必要|不允许|禁止|严禁|别|"
+    r"关闭|关掉|关了|取消|停用|禁用|不开|不启用|不使用|别用|别开|"
+    r"don't|do not|no need to|without|stop|disable|turn off"
+    r")"
+    r"[^，。！？,.!?\n]{0,8}"
+    + _DEEP_CANDIDATE_PATTERN
+)
+_DEEP_DISABLE_AFTER_RE = re.compile(
+    _DEEP_CANDIDATE_PATTERN
+    + r"(?:模式|功能)?(?:就|也|先|还是)?"
+    r"(?:不用|不要|不需要|不必|算了|免了|关掉|关闭|取消|停用|禁用|"
+    r"off|disabled)"
+)
+_DEEP_META_BEFORE_RE = re.compile(
+    r"(?:"
+    r"什么是|啥是|什么叫|啥叫|解释(?:一下)?|介绍(?:一下)?|说明(?:一下)?|"
+    r"定义(?:一下)?|讲讲|聊聊|谈谈|科普(?:一下)?|"
+    r"你(?:怎么|如何)(?:看待|看|理解|评价)|"
+    r"what is|what's|how does|how do you|how to|why use|explain|"
+    r"meaning of|tell me about"
+    r")"
+    r"[^，。！？,.!?\n]{0,8}"
+    + _DEEP_CANDIDATE_PATTERN
+)
+_DEEP_META_AFTER_RE = re.compile(
+    _DEEP_CANDIDATE_PATTERN
+    + r"(?:模式|功能|能力)?"
+    r"(?:是什么|是什么意思|什么意思|啥意思|是啥|是啥意思|是怎么|"
+    r"怎么用|如何用|怎么开启|如何开启|怎么开|怎么关|怎么关闭|如何关闭|"
+    r"有什么区别|有啥区别|什么区别|的原理|的工作原理|的英文|"
+    r"用英语怎么说|是干嘛的|是做什么的|有什么用|有用吗|有用么|"
+    r"有哪些用|有哪些好处|有什么好处|有什么缺点|有什么坏处|有什么优点|"
+    r"有啥用|有啥好处|有啥缺点|好不好|怎么样|如何理解|怎么理解|"
+    r"的(?:看法|理解|定义|意义|重要性|作用|区别|原理)|是一种|属于|"
+    r"真的有用|到底|究竟|吗|么|"
+    r"(?:和|与|跟)[^，。！？,.!?\n]{1,12}"
+    r"(?:有什么区别|有啥区别|的区别)|"
+    r"work(?:s|ing)?|means|definition|vs\b|versus)"
+)
+
 
 def _normalize(text: str) -> str:
     return unicodedata.normalize("NFKC", text or "").casefold().strip()
+
+
+def wants_deep_thinking(text: str) -> bool:
+    """Whether the user explicitly asks the bot to think deeply.
+
+    Only an explicit positive instruction counts; negations ("不用深度思考")
+    and questions about the term itself ("什么是深度思考") do not.
+    """
+    content = _normalize(text)
+    if not content or not _DEEP_CANDIDATE_RE.search(content):
+        return False
+    if _EXPLICIT_NO_SEARCH_RE.search(content):
+        return False
+    if _DEEP_DISABLE_BEFORE_RE.search(content):
+        return False
+    if _DEEP_DISABLE_AFTER_RE.search(content):
+        return False
+    if _DEEP_SELF_STATEMENT_RE.search(content):
+        return False
+    if _DEEP_PAST_AFTER_RE.search(content):
+        return False
+    if _DEEP_META_BEFORE_RE.search(content):
+        return False
+    if _DEEP_META_AFTER_RE.search(content):
+        return False
+    return True
 
 
 def needs_web_search(text: str, quote_text: str = "") -> bool:
@@ -102,6 +198,8 @@ def needs_web_search(text: str, quote_text: str = "") -> bool:
     if _EXPLICIT_NO_SEARCH_RE.search(content):
         return False
     if _EXPLICIT_SEARCH_RE.search(content):
+        return True
+    if wants_deep_thinking(text):
         return True
     if _SHORT_CHAT_RE.match(content):
         return False

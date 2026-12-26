@@ -60,6 +60,7 @@ class Config:
     web_search_timeout_seconds: float
     web_search_max_rounds: int
     web_search_provider: str
+    web_search_fallback_enabled: bool
     anysearch_api_key: str
     anysearch_base_url: str
     chat_history_enabled: bool
@@ -69,6 +70,8 @@ class Config:
     refresh_fallback_chat: str
     auto_focus_chat: str
     max_reply_chars: int
+    emoji_enabled: bool
+    emoji_max_per_reply: int
     send_settle_seconds: float
     debug_save_captures: bool
     capture_dir: str
@@ -188,10 +191,12 @@ def load_config(env: Mapping[str, str]) -> Config:
     if quote_mode not in {"native", "text", "off"}:
         raise ConfigError("QUOTE_MODE 必须是 native/text/off")
     web_search_provider = _str(
-        env, "WEB_SEARCH_PROVIDER", "anysearch"
+        env, "WEB_SEARCH_PROVIDER", "deepseek"
     ).lower()
-    if web_search_provider not in {"anysearch", "bing"}:
-        raise ConfigError("WEB_SEARCH_PROVIDER 必须是 anysearch/bing")
+    if web_search_provider not in {"deepseek", "anysearch", "bing"}:
+        raise ConfigError(
+            "WEB_SEARCH_PROVIDER 必须是 deepseek/anysearch/bing"
+        )
 
     return Config(
         deepseek_api_key=deepseek_api_key,
@@ -273,6 +278,9 @@ def load_config(env: Mapping[str, str]) -> Config:
         ),
         web_search_max_rounds=_int(env, "WEB_SEARCH_MAX_ROUNDS", 3),
         web_search_provider=web_search_provider,
+        web_search_fallback_enabled=_bool(
+            env, "WEB_SEARCH_FALLBACK_ENABLED", True
+        ),
         anysearch_api_key=_str(env, "ANYSEARCH_API_KEY", ""),
         anysearch_base_url=_str(
             env, "ANYSEARCH_BASE_URL", "https://api.anysearch.com"
@@ -294,6 +302,10 @@ def load_config(env: Mapping[str, str]) -> Config:
         ),
         auto_focus_chat=_str(env, "AUTO_FOCUS_CHAT", ""),
         max_reply_chars=_int(env, "MAX_REPLY_CHARS", 800),
+        emoji_enabled=_bool(env, "EMOJI_ENABLED", True),
+        emoji_max_per_reply=_bounded_int(
+            env, "EMOJI_MAX_PER_REPLY", 3, minimum=0, maximum=10
+        ),
         send_settle_seconds=_float(env, "SEND_SETTLE_SECONDS", 0.8, minimum=0.0),
         debug_save_captures=_bool(env, "DEBUG_SAVE_CAPTURES", False),
         capture_dir=_str(env, "CAPTURE_DIR", "runtime/captures"),

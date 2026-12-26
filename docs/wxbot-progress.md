@@ -23,6 +23,159 @@
 - 复现：2026-12-23 问 `@小齐哥 明天（12-24）火箭打76人几点/谁赢`，对比直接调用
   `web_search("2026-12-24 NBA 火箭 76人 赛程")` 的返回结果。
 
+## 最新更新（2026-12-26 14:37：机器人回复支持发送 Unicode emoji 与微信内置小黄脸）
+
+- 需求：先支持发送 Unicode emoji 和微信内置小黄脸，只做发送不做识别；自定义贴纸/图片/GIF 后续再优化。
+- 实机可行性（guest WeChat **4.2.1**，仅输入框预览、**没有向任何群发测试消息**）：
+  短暂 `SIGSTOP` bot → 点击输入框 → 用现有 `paste_text` 粘贴
+  `[微笑][捂脸][旺柴] 😂👍❤️` → 截图确认输入框直接渲染为 6 个彩色图标：前三个是微信内置黄脸
+  （方括号代码在输入阶段即被客户端转成富文本），后三个是 Unicode emoji，发送按钮可用；
+  `clear_input_text` 后截图确认输入区已清空，`SIGCONT` 恢复 bot。截图临时保存在宿主
+  `/tmp/wxbot_emoji_probe_full.png` / `_cleared_full.png`（仅验证用，不入库）。
+  因此发送实现不需要点表情面板：模型输出方括号代码作为普通文本，沿用现有剪贴板文字 RPA。
+- 实现：
+  1. 新增 `core/emoji.py`：`WECHAT_FACE_CODES` 109 个官方内置表情名称；
+     `WECHAT_FACE_ALIASES`（狗头/doge→旺柴、笑哭→破涕为笑、赞/点赞→强、抱抱→拥抱、感谢→合十、
+     ok→OK、emm→Emm 等）；`sanitize_reply_emoji(text, enabled, max_count)` 统一规范代码并
+     按 Unicode 图形簇（ZWJ/肤色/VS16/国旗/键帽算 1 个）+ 内置黄脸合计限额，超出丢弃；
+     未知普通方括号文本保留；禁用时移除受支持表情；`safe_emoji_cut` 提供安全切分边界。
+  2. `config.py` / `.env.example` / `app.py`：新增 `EMOJI_ENABLED`（默认 true）、
+     `EMOJI_MAX_PER_REPLY`（默认 3，范围 0..10）；`build_monitor` 传给 ChatService 与 PromptBuilder。
+     guest `.env` 无需修改即用默认值。
+  3. `core/chat.py`：原生成功回复、本地/回退回复在写助手记忆前统一清洗，记忆保存规范文本；
+     `FALLBACK_SYSTEM` 同步允许少量 Unicode emoji 与 [微笑][捂脸][旺柴] 等。
+  4. `core/prompt.py` / `prompts/system.md`：允许按语气自然、少量使用 Unicode emoji 和微信内置
+     黄脸方括号代码（如 [微笑][捂脸][旺柴][奸笑][吃瓜][翻白眼][叹气][裂开][666][好的][强][抱拳]）；
+     整条回复合计最多 N 个（宁少勿多，不堆同一表情、不代替正经回答、不编造代码/贴纸/图片/颜文字）；
+     关闭时明确禁止。人设身份/价值观/搜索与深度思考规则未改。
+  5. `core/split.py`：长回复硬切时调用 `safe_emoji_cut`，不会切断 `[微笑]` 或组合 emoji；原标点/换行规则不变。
+- 测试：宿主与 guest `./venv/bin/pytest -q` → **575 passed, 2 skipped**（新增 20 条：
+  tests/test_emoji.py 13 条 + chat 3 条 + prompt 2 条 + config 1 条 + app 1 条；覆盖 109 代码完整性、
+  别名/大小写、未知方括号、Unicode 簇、混合预算、禁用、记忆写规范文本、原生元数据保留、切分保护）。
+- 真实 API 离线冒烟（不发群）：
+  - 宿主新代码默认配置：提示词 3503 字；回夸场景输出 `…[旺柴]😏`、另一轮 `…[捂脸] …👍`，
+    两种形式均保留，耗时约 1.3–1.9s。
+  - guest 同步后、重启前用 guest `.env`+正式提示词：提示词 **4869/5000**；两轮回夸场景均输出
+    `😏 [旺柴]`（Unicode + 内置黄脸同时出现），耗时 1.36s / 0.68s，error=None，未超上限。
+  - 仅验证模型回复与渲染预览，未向正式群发实测消息。
+- 部署/状态：同步前备份 guest
+  `/tmp/wxbot_pre_outgoing_emoji_backup_20261226-143727.tar.gz`；rsync 同步代码/测试/文档（不动
+  guest `.env`/runtime/logs/venv），guest pytest 575 passed；`launchctl kickstart -k gui/501/com.wxbot`
+  重启 PID **34692 → 35022**（runs=26，新进程 14:37:40 启动）；`tools/guest_health.py` 直连
+  `ok=true group=今年一起发大财 rows=30`；宿主 `deploy/heartbeat.py` 写入
+  `2026-12-26T14:37:44 ok group=今年一起发大财 ip=192.168.64.2`。设计见
+  `docs/superpowers/specs/2026-12-26-wxbot-outgoing-emoji-design.md`。未提交 git；guest `.env` 未改未打印。
+
+## 最新更新（2026-12-26 12:50：群友明确要求深度思考时，原生联网搜索才开启 thinking=enabled）
+
+- 需求：规则沿用原 `search_gate` 保守判断，不采用“全交给模型决定是否搜”；只新增一条：
+  当群友对机器人的指令明确表达「深度思考」含义时，本次 `deepseek_web_search` 请求设
+  `thinking={"type":"enabled"}`，否则原生联网/读链接一律 `disabled`。
+- 实现：
+  1. `core/search_gate.py`：新增 `wants_deep_thinking(text)`。识别明确正面指令：
+     `深度思考/深入思考/深度分析/深入分析/深度调研/认真思考/仔细推敲/深思熟虑/
+     好好想想/往深了想/think deeply/deep dive/think step by step/deep analysis` 等。
+     排除否定（不用/不要/别/关闭/disable）、概念提问（是什么/怎么用/有什么区别/你支持吗）、
+     自述或过去时（我昨晚深度思考了一下）；只检查用户本轮直接文本，不把引用当指令。
+     `wants_deep_thinking` 自身也是搜索触发条件之一（无显式「不用搜」时），例如
+     「请深入分析一下这个行业前景」会触发原生搜索；原有 `needs_web_search` 规则全部保留，
+     「不用搜，深度思考一下」仍不搜、不 enabled。
+  2. `core/deepseek.py`：新增 `NATIVE_WEB_THINKING_ENABLED`；`reply_native_web(...,
+     deep_thinking=False)` 仅当 `deep_thinking and use_search` 时 `extra_body={"thinking":
+     {"type":"enabled"}}`，否则 `disabled`；只读链接永远 disabled。日志增加
+     `thinking=enabled/disabled`。enabled 模式下模型纯推理 `calls=0` 时保留其最终回答，
+     不当作失败回退；若存在服务端调用但全部 failed 仍抛 `DeepSeekError` 回退 AnySearch→Bing。
+  3. `core/chat.py`：`deep_requested = wants_deep_thinking(text)`；有 gate 时
+     `search_needed = gate(...) or deep_requested`，仅把 `deep_requested and search_needed`
+     传给原生客户端。普通搜索/纯 URL 读取 `deep_thinking=False`；原生失败时回退逻辑不变。
+     本地思考默认行为、AnySearch/Bing 旧通道、原规则判断均未改。
+  4. `core/prompt.py` / `FALLBACK_SYSTEM`：原生边界新增：群友明确要求深度思考时本轮已开启
+     深度思考模式，内部充分推理、必要时多步检索核实，回复里不要提模式或内部推理过程。
+  5. README 与实际策略同步；无新增 `.env` 配置项。
+- 测试：宿主与 guest `./venv/bin/pytest -q` → **555 passed, 2 skipped**（新增 65 条：
+  正面/否定/概念提问/自述过去时/引用不触发、显式深度指令新增触发、ChatService 路由与
+  disabled 默认/回退、原生请求 enabled/disabled、enabled 无调用保留、读链接永不 enabled）。
+- 真实 API 验证（新代码、离线调用不发群）：
+  - 宿主正式配置+提示词：`DEEP_EXPLICIT`「请深度思考一下：嘉定马陆的房价未来会跌吗？」→
+    13.31s，prompt=25199 completion=2497 total=27696，server `tool_search=9`，
+    日志 `DeepSeek native web requested=deepseek_web_search thinking=enabled calls=2
+    completed=2`，error=None，回复 633 字。
+  - 宿主普通搜索「帮我搜一下今天有什么新闻」→ 2.57s，total=10522，`tool_search=3`，
+    `thinking=disabled calls=1 completed=1 annotations=14`，未回退。
+  - 宿主否定「不用深度思考，帮我搜一下今天有什么新闻」→ 2.54s，total=10260，
+    `tool_search=3`，`thinking=disabled calls=1 completed=1`，未启用且正常搜索。
+  - guest 同步后、重启前用 guest `.env`+正式提示词：提示词 4479/5000；明确深度问题
+    「请深度思考一下：嘉定马陆的房价未来会跌吗？」→ 6.31s，prompt=22529 completion=898
+    total=23427，`tool_search=2`，`thinking=enabled calls=3 completed=3 annotations=4`，
+    error=None，回复 518 字。
+  - 仅真实 API 冒烟，未向任何群发送测试消息；enabled/disabled 结论以日志与请求参数为准，
+    Token/耗时随搜索结果与缓存变化，单次数据不代表平均。
+- 部署/状态：同步前备份 guest
+  `/tmp/wxbot_pre_deep_thinking_enabled_backup_20261226-125013.tar.gz`；rsync 同步代码/测试/
+  文档（不动 guest `.env`/runtime/logs/venv），guest pytest 555 passed；`launchctl kickstart -k
+  gui/501/com.wxbot` 重启 PID **33020 → 34692**（runs=25，新进程 12:50:31 启动）；
+  `tools/guest_health.py` 直连 `ok=true group=今年一起发大财 rows=31`；宿主
+  `deploy/heartbeat.py` 写入 `2026-12-26T12:50:35 ok group=今年一起发大财 ip=192.168.64.2`。
+  未提交 git；guest `.env` 未改未打印。
+
+## 最新更新（2026-12-26 00:08：联网搜索改为 DeepSeek 原生服务端工具，AnySearch/Bing 保留回退）
+
+- 需求/确认方案：`web_search` 主通道改为 DeepSeek 官方服务端工具 `deepseek_web_search`
+  + `deepseek_read_url`（读群友消息里的链接）；旧 AnySearch→Bing 本地工具通道保留为
+  可配置兜底。设计见
+  `docs/superpowers/specs/2026-12-26-wxbot-deepseek-native-web-tools-design.md`。
+- 官方文档与 guest 现有 Key 实测（只发独立 API 冒烟，未发群消息）：
+  - `deepseek-flash` + Chat Completions 声明原生工具即可，搜索/抓取在服务端完成；
+    `message.server_tool_calls` 为扩展字段，引用在 `message.annotations`。
+  - 加 `extra_body={"thinking":{"type":"disabled"}}` 后为普通 `kind=search`（约
+    1.5–2.5s，`usage.server_tool_use.tool_search=3`）；不传 thinking 默认走
+    `deep_search`（会 open_page 多步）。
+  - 实测关闭思考时原生工具与本地 function tools 混用返回 400
+    `client tools can only be used together with deepseek_web_search in thinking mode`；
+    所以原生联网轮只发服务端工具，不带 get_weather/get_chat_history/旧 web_search。
+  - `deepseek_read_url` 只识别最后一条用户消息里的 URL；把上轮 assistant 的
+    `server_tool_calls`（含 `signature`）原样放回历史后，第二轮能继续回答页面标题。
+    实测 example.com：`deepseek_read_url kind=read_link status=completed`，
+    `usage.server_tool_use.tool_fetch=1`。
+- 实现：
+  1. `core/deepseek.py`：新增 `NativeWebReply`、`NATIVE_SEARCH_TOOL`、
+     `NATIVE_READ_URL_TOOL`、`NATIVE_WEB_THINKING_DISABLED` 和
+     `DeepSeekClient.reply_native_web(messages, use_search=, use_read_url=)`；
+     原生只声明需要的工具、不传 tool_choice、记录 server_tool_use 日志；全部调用
+     failed 或 calls=0 时抛 `DeepSeekError` 供回退；旧 `reply()` 本地循环不变。
+  2. `core/chat.py`：新增 `contains_url`（识别 http/https，含引用文本）。ChatService
+     新增 `native_web_tools_enabled` / `native_web_fallback_enabled`：gate 需要搜索
+     → 原生 search（有 URL 时同时 read_url）；不搜索但含 URL → 原生只读链接；
+     都没有 → 旧本地路径。原生成功保存元数据；原生 `DeepSeekError` 且回退开启 →
+     warning 后走旧 reply；回退关闭 → 返回走神提示并带 error。
+  3. `core/memory.py`：`append_assistant(..., extra=...)` 深拷贝保存
+     `server_tool_calls`，不允许覆盖 role/content；`get_messages` 深拷贝返回。
+  4. `core/prompt.py` / `prompts/system.md` / `FALLBACK_SYSTEM`：静态规则用通道
+     无关措辞；原生开启时边界提示优先 `deepseek_web_search`、链接用
+     `deepseek_read_url`，并要求保持口语、不要输出 Markdown 星号/列表/裸链接。
+  5. `config.py` / `app.py` / `.env.example`：`WEB_SEARCH_PROVIDER` 默认
+     `anysearch` → `deepseek`（合法值 deepseek/anysearch/bing）；新增
+     `WEB_SEARCH_FALLBACK_ENABLED` 默认 true。原生模式下旧 WebToolbox 内部 provider
+     用 anysearch（保留 AnySearch→Bing 兜底并提供 get_weather）；`anysearch`/`bing`
+     可强制只用旧通道。README 同步。
+- 测试：新增原生请求/响应解析、全失败/未使用、部分成功、URL 触发与引用 URL、
+  两种工具同时声明、回退开/关、本地工具不混用、多轮元数据深拷贝、Prompt 提示、
+  app 接线/配置校验；宿主与 guest `./venv/bin/pytest -q` → **490 passed, 2 skipped**。
+- 真实 API 冒烟（guest 同步后、重启前，用 guest `.env` + 正式提示词/画像，仅本地
+  调用不写群）：原生 `deepseek_web_search` 普通搜索成功（1.63s，calls=1 completed=1），
+  原生 `deepseek_read_url` 成功（0.95s，tool_fetch=1），随后不带 URL 追问页面标题
+  走本地路径仍答 `Example Domain`（0.62s）；提示词 4373/5000 字符。生产提示词约束下
+  搜索回复无 `**`/列表。
+- 部署/运行：同步前备份 guest
+  `/tmp/wxbot_pre_deepseek_native_web_backup_20261226-000634.tar.gz`；rsync 仅同步代码/
+  文档/测试（不动 guest `.env`、runtime、logs、venv），校验无剩余差异，guest 跑测试
+  490 passed。`launchctl kickstart -k gui/501/com.wxbot` 重启 PID **32473 → 33020**
+  （runs=24，新进程 00:06:58 启动）；`tools/guest_health.py` 直连 `ok=true`
+  group=今年一起发大财 rows=36；宿主 `deploy/heartbeat.py` 写入
+  `2026-12-26T00:07:02 ok group=今年一起发大财 ip=192.168.64.2`。
+- 回滚：guest `.env` 设 `WEB_SEARCH_PROVIDER=anysearch` 并重启即切回旧通道；或从上述
+  `/tmp` 备份恢复代码后重启。当前改动未提交 git；guest `.env` 未修改、未输出密钥。
+
 ## 最新更新（2026-12-25 21:12：群友明确要求联网搜索时必须先搜再答）
 
 - 需求：只要群成员指令中明确表达了需要联网搜索的含义，也要调用 `web_search`，再根据搜索结果回答。

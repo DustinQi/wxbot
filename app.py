@@ -500,13 +500,22 @@ def build_monitor(
         logger.info(
             "chat collector enabled; cleanup runs with weekly learning"
         )
+    native_web_tools_enabled = (
+        config.web_search_enabled
+        and config.web_search_provider == "deepseek"
+    )
+    legacy_search_provider = (
+        "anysearch"
+        if config.web_search_provider == "deepseek"
+        else config.web_search_provider
+    )
     web_toolbox = None
     if config.web_search_enabled:
         web_toolbox = WebToolbox(
             max_results=config.web_search_max_results,
             timeout=config.web_search_timeout_seconds,
             logger=logger,
-            provider=config.web_search_provider,
+            provider=legacy_search_provider,
             anysearch_api_key=config.anysearch_api_key,
             anysearch_base_url=config.anysearch_base_url,
         )
@@ -557,12 +566,19 @@ def build_monitor(
             ),
             chat_history_enabled=history_toolbox is not None,
             style_imitate_users=config.style_imitate_users,
+            native_web_tools_enabled=native_web_tools_enabled,
+            emoji_enabled=config.emoji_enabled,
+            emoji_max_per_reply=config.emoji_max_per_reply,
         ),
         error_notice_in_group=config.error_notice_in_group,
         logger=logger,
         web_search_gate=(
             needs_web_search if web_toolbox is not None else None
         ),
+        native_web_tools_enabled=native_web_tools_enabled,
+        native_web_fallback_enabled=config.web_search_fallback_enabled,
+        emoji_enabled=config.emoji_enabled,
+        emoji_max_per_reply=config.emoji_max_per_reply,
     )
     quota = QuotaStore(
         path=config.quota_file,

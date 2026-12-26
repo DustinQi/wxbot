@@ -1,6 +1,6 @@
 import pytest
 
-from core.search_gate import needs_web_search
+from core.search_gate import needs_web_search, wants_deep_thinking
 
 
 @pytest.mark.parametrize(
@@ -109,3 +109,107 @@ def test_explicit_search_instruction_triggers_search(text):
 def test_explicit_no_search_still_wins():
     assert needs_web_search("不用联网搜索，直接回答") is False
     assert needs_web_search("别查资料了，随便说说") is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "请深度思考一下：嘉定马陆的房价未来会跌吗",
+        "开启深度思考模式再回答",
+        "深度思考",
+        "能不能开启深度思考？",
+        "帮我深入思考一下火箭还能不能进季后赛",
+        "请深入地思考这个问题",
+        "认真思考一下再回答",
+        "请仔细想想马陆的房子还能不能买",
+        "好好想一想，这件事到底怎么回事",
+        "认真想一想这个问题",
+        "请深入分析一下这份财报",
+        "认真分析一下这只股票",
+        "仔细分析一下这份数据",
+        "请深思熟虑后再答复",
+        "往深了想，这个行业前景如何",
+        "Think deeply about the latest AI news",
+        "Please think hard and answer carefully",
+        "Let's do a deep dive into this market",
+        "Can you think step by step about this latest result?",
+        "Please provide a deep analysis of this report",
+        "请深度思考模式回答",
+    ],
+)
+def test_explicit_deep_thinking_directives(text):
+    assert wants_deep_thinking(text) is True
+    assert needs_web_search(text) is True
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "不用深度思考，简单回答就行",
+        "不要开启深度思考模式",
+        "别开启深度思考",
+        "关闭深度思考模式",
+        "请关闭深度思考模式",
+        "不要用深度思考模式，直接回答",
+        "深度思考不用了，正常回答",
+        "深度思考模式关掉吧",
+        "不要深入分析，直接说结论",
+        "不用认真思考，随便答",
+        "别往深了想，简单说",
+        "don't think deeply, just answer briefly",
+        "no need to think hard about this",
+        "disable deep thinking mode",
+    ],
+)
+def test_negated_deep_thinking_is_not_enabled(text):
+    assert wants_deep_thinking(text) is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "深度思考是什么",
+        "深度思考是什么意思",
+        "什么是深度思考",
+        "解释一下深度思考",
+        "深度思考模式怎么开启",
+        "深度思考模式和普通模式有什么区别",
+        "深度思考模式的原理是什么",
+        "深度思考模式有什么缺点",
+        "你支持深度思考吗",
+        "你怎么看待深度思考",
+        "深度思考是一种什么能力",
+        "what is deep thinking",
+        "how does deep thinking work",
+        "explain deep thinking",
+    ],
+)
+def test_questions_about_deep_thinking_are_not_directives(text):
+    assert wants_deep_thinking(text) is False
+    assert needs_web_search(text) is False
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "我昨晚深度思考了一下这个问题，还是没想明白",
+        "我刚才认真分析了一下数据，发现不对劲",
+        "他自己仔细想过这个方案",
+        "别多想，我就是感慨一下",
+    ],
+)
+def test_self_reflection_or_past_statement_does_not_enable(text):
+    assert wants_deep_thinking(text) is False
+
+
+def test_deep_thinking_directive_adds_search_trigger_but_no_search_still_wins():
+    # Original gate alone would not search a generic request for deep thought.
+    assert needs_web_search("请深入分析一下这个行业前景") is True
+    assert needs_web_search("不用搜，深度思考一下就好") is False
+    assert wants_deep_thinking("不用搜，深度思考一下就好") is False
+    assert needs_web_search("深度思考是什么", "请介绍深度思考") is False
+
+
+def test_deep_thought_phrase_in_quote_does_not_enable_deep_mode():
+    assert wants_deep_thinking("是什么意思") is False
+    assert wants_deep_thinking("回答这个问题") is False

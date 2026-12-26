@@ -1,6 +1,7 @@
-from core.chat import ChatService
-from core.deepseek import DeepSeekError
+from core.chat import ChatService, contains_url
+from core.deepseek import DeepSeekError, NativeWebReply
 from core.memory import GroupMemory
+from core.search_gate import needs_web_search
 from transport.base import QuotedMessage
 
 
@@ -288,3 +289,489 @@ def test_chat_gate_receives_quote_text():
         quote=QuotedMessage(sender="Bob", text="引用原文", kind="text"),
     )
     assert seen == [("什么意思", "引用原文")]
+
+
+class FakeNativeDeepSeek:
+    def __init__(
+        self,
+        *,
+        native_result=None,
+        native_error=None,
+        legacy_reply="旧通道回答",
+        legacy_error=None,
+    ):
+        self.native_result = native_result or NativeWebReply(
+            "原生回答", server_tool_calls=[]
+        )
+        self.native_error = native_error
+        self.legacy_reply = legacy_reply
+        self.legacy_error = legacy_error
+        self.native_calls = []
+        self.deep_flags = []
+        self.native_messages = []
+        self.legacy_calls = []
+        self.last_legacy_allowed_tools = None
+
+    def reply_native_web(
+        self,
+        messages,
+        *,
+        use_search=False,
+        use_read_url=False,
+        deep_thinking=False,
+    ):
+        self.native_calls.append((use_search, use_read_url))
+        self.deep_flags.append(deep_thinking)
+        self.native_messages.append(messages)
+        if self.native_error is not None:
+            raise self.native_error
+        return self.native_result
+
+    def reply(self, messages, tool_context=None, allowed_tools=None):
+        self.legacy_calls.append(messages)
+        self.last_legacy_allowed_tools = allowed_tools
+        if self.legacy_error is not None:
+            raise self.legacy_error
+        return self.legacy_reply
+
+
+class WarningLogger:
+    def __init__(self):
+        self.warnings = []
+
+    def warning(self, *args, **kwargs):
+        self.warnings.append(args)
+
+    def exception(self, *args, **kwargs):
+        pass
+
+
+def _native_result(text="搜到了", calls=None):
+    if calls is None:
+        calls = [
+            {
+                "index": 0,
+                "calls": [
+                    {
+                        "type": "deepseek_web_search",
+                        "kind": "search",
+                        "status": "completed",
+                        "sources": [
+                            {
+                                "type": "url",
+                                "url": "https://example.com/news",
+                            }
+                        ],
+                    }
+                ],
+            }
+        ]
+    return NativeWebReply(text, server_tool_calls=calls)
+
+
+def test_native_web_search_uses_native_client_and_preserves_history():
+    calls = _native_result().server_tool_calls
+    fake = FakeNativeDeepSeek(native_result=_native_result())
+    mem = GroupMemory(2, 30, clock=lambda: 0.0)
+    svc = ChatService(
+        fake,
+        mem,
+        "sys",
+        web_search_gate=lambda text, quote_text: True,
+        native_web_tools_enabled=True,
+    )
+    result = svc.handle_group_message(
+        "g1", "Alice", "帮我搜一下今天有什么新闻"
+    )
+    assert result.reply == "搜到了"
+    assert result.error is None
+    assert fake.native_calls == [(True, False)]
+    assert fake.deep_flags == [False]
+    assert fake.legacy_calls == []
+    assert fake.native_messages[0][-1]["content"] == (
+        "[Alice] 帮我搜一下今天有什么新闻"
+    )
+    history = mem.get_messages("g1")
+    assert history[-1] == {
+        "role": "assistant",
+        "content": "搜到了",
+        "server_tool_calls": calls,
+    }
+    svc.handle_group_message("g1", "Alice", "继续说")
+    forwarded = fake.native_messages[-1]
+    assert forwarded[-2] == {
+        "role": "assistant",
+        "content": "搜到了",
+        "server_tool_calls": calls,
+    }
+    assert forwarded[-1]["role"] == "user"
+
+
+def test_native_read_url_triggers_for_url_even_without_search_signal():
+    read_calls = [
+        {
+            "index": 0,
+            "calls": [
+                {
+                    "type": "deepseek_read_url",
+                    "kind": "read_link",
+                    "status": "completed",
+                    "signature": "encrypted-page",
+                }
+            ],
+        }
+    ]
+    fake = FakeNativeDeepSeek(
+        native_result=_native_result("这是示例页面", read_calls)
+    )
+    mem = GroupMemory(2, 30, clock=lambda: 0.0)
+    svc = ChatService(
+        fake,
+        mem,
+        "sys",
+        web_search_gate=lambda text, quote_text: False,
+        native_web_tools_enabled=True,
+    )
+    result = svc.handle_group_message(
+        "g1", "Alice", "帮我看看 https://example.com/ 讲什么"
+    )
+    assert result.reply == "这是示例页面"
+    assert fake.native_calls == [(False, True)]
+    assert fake.deep_flags == [False]
+    assert fake.legacy_calls == []
+    assert mem.get_messages("g1")[-1]["server_tool_calls"] == read_calls
+
+
+def test_native_read_url_detects_url_in_quoted_text():
+    fake = FakeNativeDeepSeek()
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        web_search_gate=lambda text, quote_text: False,
+        native_web_tools_enabled=True,
+    )
+    svc.handle_group_message(
+        "g1",
+        "Alice",
+        "这讲得对吗",
+        quote=QuotedMessage(
+            sender="Bob",
+            text="看看 https://example.com/a 这篇",
+            kind="text",
+        ),
+    )
+    assert fake.native_calls == [(False, True)]
+
+
+def test_native_declares_both_tools_for_search_with_url():
+    fake = FakeNativeDeepSeek()
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        web_search_gate=lambda text, quote_text: True,
+        native_web_tools_enabled=True,
+    )
+    svc.handle_group_message(
+        "g1", "Alice", "搜一下这个链接的最新消息 https://example.com/news"
+    )
+    assert fake.native_calls == [(True, True)]
+
+
+def test_native_mode_uses_legacy_for_chat_without_search_or_url():
+    fake = FakeNativeDeepSeek(legacy_reply="行")
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        web_search_gate=lambda text, quote_text: False,
+        native_web_tools_enabled=True,
+    )
+    result = svc.handle_group_message("g1", "Alice", "写首诗")
+    assert result.reply == "行"
+    assert fake.native_calls == []
+    assert len(fake.legacy_calls) == 1
+    assert fake.last_legacy_allowed_tools == {
+        "get_weather",
+        "get_chat_history",
+    }
+
+
+def test_native_disabled_keeps_legacy_search_path():
+    fake = FakeNativeDeepSeek(legacy_reply="旧搜索回答")
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        web_search_gate=lambda text, quote_text: True,
+    )
+    result = svc.handle_group_message("g1", "Alice", "搜一下新闻")
+    assert result.reply == "旧搜索回答"
+    assert fake.native_calls == []
+    assert fake.last_legacy_allowed_tools is None
+
+
+def test_native_failure_falls_back_to_legacy_search():
+    fake = FakeNativeDeepSeek(
+        native_error=DeepSeekError("native web tools failed"),
+        legacy_reply="旧通道搜到的结果",
+    )
+    logger = WarningLogger()
+    mem = GroupMemory(2, 30, clock=lambda: 0.0)
+    svc = ChatService(
+        fake,
+        mem,
+        "sys",
+        logger=logger,
+        web_search_gate=lambda text, quote_text: True,
+        native_web_tools_enabled=True,
+        native_web_fallback_enabled=True,
+    )
+    result = svc.handle_group_message("g1", "Alice", "查一下最新消息")
+    assert result.reply == "旧通道搜到的结果"
+    assert result.error is None
+    assert fake.native_calls == [(True, False)]
+    assert len(fake.legacy_calls) == 1
+    assert fake.last_legacy_allowed_tools is None
+    assert any(
+        "falling back to legacy search" in str(args)
+        for args in logger.warnings
+    )
+    assert "server_tool_calls" not in mem.get_messages("g1")[-1]
+
+
+def test_native_url_failure_fallback_does_not_expose_local_web_search():
+    fake = FakeNativeDeepSeek(
+        native_error=DeepSeekError("native down"),
+        legacy_reply="看不了链接",
+    )
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        web_search_gate=lambda text, quote_text: False,
+        native_web_tools_enabled=True,
+    )
+    result = svc.handle_group_message(
+        "g1", "Alice", "看看 https://example.com/"
+    )
+    assert result.reply == "看不了链接"
+    assert fake.native_calls == [(False, True)]
+    assert fake.last_legacy_allowed_tools == {
+        "get_weather",
+        "get_chat_history",
+    }
+
+
+def test_native_failure_without_fallback_returns_error_notice():
+    fake = FakeNativeDeepSeek(
+        native_error=DeepSeekError("native web tools failed")
+    )
+    logger = WarningLogger()
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        logger=logger,
+        web_search_gate=lambda text, quote_text: True,
+        native_web_tools_enabled=True,
+        native_web_fallback_enabled=False,
+    )
+    result = svc.handle_group_message("g1", "Alice", "搜索最新进展")
+    assert result.reply == "小齐哥暂时走神了，稍后再聊"
+    assert result.error == "native web tools failed"
+    assert fake.native_calls == [(True, False)]
+    assert fake.legacy_calls == []
+    assert any(
+        "fallback disabled" in str(args)
+        for args in logger.warnings
+    )
+
+
+def test_native_explicit_deep_thinking_enables_mode_for_search():
+    fake = FakeNativeDeepSeek(
+        native_result=_native_result("深度查证后的回答")
+    )
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        web_search_gate=needs_web_search,
+        native_web_tools_enabled=True,
+    )
+    result = svc.handle_group_message(
+        "g1", "Alice", "请深度思考一下嘉定马陆的房价未来会跌吗"
+    )
+    assert result.reply == "深度查证后的回答"
+    assert result.error is None
+    assert fake.native_calls == [(True, False)]
+    assert fake.deep_flags == [True]
+    assert fake.legacy_calls == []
+
+
+def test_native_ordinary_search_never_enables_thinking():
+    fake = FakeNativeDeepSeek(native_result=_native_result("普通搜索结果"))
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        web_search_gate=needs_web_search,
+        native_web_tools_enabled=True,
+    )
+    result = svc.handle_group_message(
+        "g1", "Alice", "帮我搜一下今天有什么新闻"
+    )
+    assert result.reply == "普通搜索结果"
+    assert fake.native_calls == [(True, False)]
+    assert fake.deep_flags == [False]
+
+
+def test_native_deep_directive_itself_triggers_native_search():
+    fake = FakeNativeDeepSeek(
+        native_result=_native_result("深入分析后的回答")
+    )
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        # Even when a gate would otherwise stay closed, the explicit new rule
+        # is additive and selects the native deep-thinking search path.
+        web_search_gate=lambda text, quote_text: False,
+        native_web_tools_enabled=True,
+    )
+    result = svc.handle_group_message(
+        "g1", "Alice", "请深入分析一下这个行业前景"
+    )
+    assert result.reply == "深入分析后的回答"
+    assert fake.native_calls == [(True, False)]
+    assert fake.deep_flags == [True]
+    assert fake.legacy_calls == []
+
+
+def test_native_explicit_no_search_wins_over_deep_directive():
+    fake = FakeNativeDeepSeek(legacy_reply="不搜，凭本事回答")
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        web_search_gate=needs_web_search,
+        native_web_tools_enabled=True,
+    )
+    result = svc.handle_group_message(
+        "g1", "Alice", "不用搜，深度思考一下就好"
+    )
+    assert result.reply == "不搜，凭本事回答"
+    assert fake.native_calls == []
+    assert fake.deep_flags == []
+    assert len(fake.legacy_calls) == 1
+    assert fake.last_legacy_allowed_tools == {
+        "get_weather",
+        "get_chat_history",
+    }
+
+
+def test_native_question_about_deep_thinking_does_not_enable_it():
+    fake = FakeNativeDeepSeek(legacy_reply="就是一种思考方式")
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        web_search_gate=needs_web_search,
+        native_web_tools_enabled=True,
+    )
+    result = svc.handle_group_message(
+        "g1", "Alice", "深度思考是什么"
+    )
+    assert result.reply == "就是一种思考方式"
+    assert fake.native_calls == []
+    assert fake.deep_flags == []
+    assert len(fake.legacy_calls) == 1
+
+
+def test_native_deep_failure_keeps_fallback_to_legacy_channel():
+    fake = FakeNativeDeepSeek(
+        native_error=DeepSeekError("native web tools failed"),
+        legacy_reply="AnySearch 兜底结果",
+    )
+    logger = WarningLogger()
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        logger=logger,
+        web_search_gate=needs_web_search,
+        native_web_tools_enabled=True,
+        native_web_fallback_enabled=True,
+    )
+    result = svc.handle_group_message(
+        "g1", "Alice", "请深度思考一下今天有什么新闻"
+    )
+    assert result.reply == "AnySearch 兜底结果"
+    assert result.error is None
+    assert fake.native_calls == [(True, False)]
+    assert fake.deep_flags == [True]
+    assert len(fake.legacy_calls) == 1
+    assert fake.last_legacy_allowed_tools is None
+    assert any(
+        "falling back to legacy search" in str(args)
+        for args in logger.warnings
+    )
+
+
+def test_chat_normalizes_and_limits_emoji_reply_and_memory():
+    fake = FakeDeepSeek("太对了😂👍[微笑][捂脸][狗头][奸笑]")
+    mem = GroupMemory(2, 30, clock=lambda: 0.0)
+    svc = ChatService(
+        fake,
+        mem,
+        "sys",
+        emoji_enabled=True,
+        emoji_max_per_reply=4,
+    )
+    result = svc.handle_group_message("g1", "Alice", "夸我")
+    assert result.reply == "太对了😂👍[微笑][捂脸]"
+    assert mem.get_messages("g1")[-1]["content"] == (
+        "太对了😂👍[微笑][捂脸]"
+    )
+
+
+def test_chat_removes_emoji_when_disabled():
+    fake = FakeDeepSeek("收到👍😂[微笑][ok]")
+    mem = GroupMemory(2, 30, clock=lambda: 0.0)
+    svc = ChatService(
+        fake, mem, "sys", emoji_enabled=False, emoji_max_per_reply=3
+    )
+    result = svc.handle_group_message("g1", "Alice", "收到没")
+    assert result.reply == "收到"
+    assert mem.get_messages("g1")[-1]["content"] == "收到"
+
+
+def test_native_reply_emoji_is_sanitized_and_metadata_kept():
+    native = _native_result("搞定😂👍❤️🎉[微笑]")
+    calls = native.server_tool_calls
+    fake = FakeNativeDeepSeek(native_result=native)
+    mem = GroupMemory(2, 30, clock=lambda: 0.0)
+    svc = ChatService(
+        fake,
+        mem,
+        "sys",
+        web_search_gate=needs_web_search,
+        native_web_tools_enabled=True,
+        emoji_enabled=True,
+        emoji_max_per_reply=3,
+    )
+    result = svc.handle_group_message(
+        "g1", "Alice", "帮我搜一下今天有什么新闻"
+    )
+    assert result.reply == "搞定😂👍❤️"
+    stored = mem.get_messages("g1")[-1]
+    assert stored["content"] == "搞定😂👍❤️"
+    assert stored["server_tool_calls"] == calls
+
+
+def test_contains_url_accepts_http_urls_and_rejects_plain_text():
+    assert contains_url("看看 http://example.com/a?b=1 就行")
+    assert contains_url("总结：https://example.com/文档。")
+    assert not contains_url("example.com 没有协议头不算")
+    assert not contains_url("")

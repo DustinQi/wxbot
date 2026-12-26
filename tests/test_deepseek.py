@@ -1,6 +1,10 @@
 import pytest
 
-from core.deepseek import DeepSeekClient, DeepSeekError
+from core.deepseek import (
+    DeepSeekClient,
+    DeepSeekError,
+    NativeWebReply,
+)
 
 
 class FakeMessage:
@@ -370,3 +374,299 @@ def test_allowed_tools_with_no_matching_schemas_skips_tool_offer():
     )
     assert "tools" not in factory.client.chat.completions.calls[0]
     assert executed == []
+
+
+class FakeNativeMessage:
+    def __init__(
+        self,
+        content,
+        server_tool_calls=None,
+        annotations=None,
+    ):
+        self.content = content
+        self.server_tool_calls = server_tool_calls or []
+        self.annotations = annotations or []
+
+
+def _native_response(message):
+    return FakeToolResponse(message)
+
+
+def _completed_calls(tool_type, kind):
+    return [
+        {
+            "index": 0,
+            "calls": [
+                {
+                    "index": 0,
+                    "id": "srv_1",
+                    "type": tool_type,
+                    "kind": kind,
+                    "status": "completed",
+                    "sources": [
+                        {
+                            "type": "url",
+                            "url": "https://example.com/news",
+                            "title": "示例新闻",
+                        }
+                    ],
+                }
+            ],
+        }
+    ]
+
+
+def test_native_web_search_uses_server_tool_without_client_functions():
+    calls = _completed_calls("deepseek_web_search", "search")
+    message = FakeNativeMessage(
+        " 搜到了，最近有更新。 ",
+        server_tool_calls=calls,
+        annotations=[
+            {
+                "type": "url_citation",
+                "url_citation": {"url": "https://example.com/news"},
+            }
+        ],
+    )
+    factory = FakeFactory([_native_response(message)])
+    logger = RecordingLogger()
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-flash",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+        logger=logger,
+        tool_executor=lambda *args: "should not run",
+    )
+    result = client.reply_native_web(MESSAGES, use_search=True)
+    assert isinstance(result, NativeWebReply)
+    assert result.text == "搜到了，最近有更新。"
+    assert result.server_tool_calls == calls
+    request = factory.client.chat.completions.calls[0]
+    assert request["model"] == "deepseek-flash"
+    assert request["messages"] is MESSAGES
+    assert request["tools"] == [{"type": "deepseek_web_search"}]
+    assert request["extra_body"] == {
+        "thinking": {"type": "disabled"}
+    }
+    assert "tool_choice" not in request
+    native_logs = [
+        args
+        for _, args in logger.calls
+        if args and str(args[0]).startswith("DeepSeek native web")
+    ]
+    assert native_logs == [
+        (
+            "DeepSeek native web requested=%s thinking=%s calls=%d "
+            "completed=%d annotations=%d",
+            "deepseek_web_search",
+            "disabled",
+            1,
+            1,
+            1,
+        )
+    ]
+
+
+def test_native_deep_thinking_enables_thinking_for_web_search():
+    calls = _completed_calls("deepseek_web_search", "deep_search")
+    message = FakeNativeMessage(
+        "深入查证后的回答", server_tool_calls=calls
+    )
+    factory = FakeFactory([_native_response(message)])
+    logger = RecordingLogger()
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-flash",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+        logger=logger,
+    )
+    result = client.reply_native_web(
+        MESSAGES, use_search=True, deep_thinking=True
+    )
+    assert result.text == "深入查证后的回答"
+    assert result.server_tool_calls == calls
+    request = factory.client.chat.completions.calls[0]
+    assert request["tools"] == [{"type": "deepseek_web_search"}]
+    assert request["extra_body"] == {
+        "thinking": {"type": "enabled"}
+    }
+    native_logs = [
+        args
+        for _, args in logger.calls
+        if args and str(args[0]).startswith("DeepSeek native web")
+    ]
+    assert native_logs == [
+        (
+            "DeepSeek native web requested=%s thinking=%s calls=%d "
+            "completed=%d annotations=%d",
+            "deepseek_web_search",
+            "enabled",
+            1,
+            1,
+            0,
+        )
+    ]
+
+
+def test_native_deep_thinking_accepts_reasoned_answer_without_tool_calls():
+    message = FakeNativeMessage("纯推理得出的回答")
+    factory = FakeFactory([_native_response(message)])
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-flash",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+    )
+    result = client.reply_native_web(
+        MESSAGES, use_search=True, deep_thinking=True
+    )
+    assert result.text == "纯推理得出的回答"
+    assert result.server_tool_calls == []
+    assert len(factory.client.chat.completions.calls) == 1
+    request = factory.client.chat.completions.calls[0]
+    assert request["extra_body"] == {
+        "thinking": {"type": "enabled"}
+    }
+
+
+def test_native_read_url_never_enables_thinking():
+    calls = _completed_calls("deepseek_read_url", "read_link")
+    message = FakeNativeMessage("页面摘要", server_tool_calls=calls)
+    factory = FakeFactory([_native_response(message)])
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-flash",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+    )
+    client.reply_native_web(
+        MESSAGES,
+        use_search=False,
+        use_read_url=True,
+        deep_thinking=True,
+    )
+    request = factory.client.chat.completions.calls[0]
+    assert request["tools"] == [{"type": "deepseek_read_url"}]
+    assert request["extra_body"] == {
+        "thinking": {"type": "disabled"}
+    }
+
+
+def test_native_read_url_declares_only_requested_tool():
+    calls = _completed_calls("deepseek_read_url", "read_link")
+    calls[0]["calls"][0]["signature"] = "encrypted-page"
+    message = FakeNativeMessage(
+        "这是示例页面。", server_tool_calls=calls
+    )
+    factory = FakeFactory([_native_response(message)])
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-flash",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+    )
+    result = client.reply_native_web(
+        MESSAGES, use_search=False, use_read_url=True
+    )
+    assert result.text == "这是示例页面。"
+    assert result.server_tool_calls == calls
+    request = factory.client.chat.completions.calls[0]
+    assert request["tools"] == [{"type": "deepseek_read_url"}]
+    assert request["extra_body"] == {
+        "thinking": {"type": "disabled"}
+    }
+
+
+def test_native_declares_both_tools_when_search_and_url_requested():
+    calls = _completed_calls("deepseek_web_search", "search")
+    message = FakeNativeMessage("结果", server_tool_calls=calls)
+    factory = FakeFactory([_native_response(message)])
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-flash",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+    )
+    client.reply_native_web(
+        MESSAGES, use_search=True, use_read_url=True
+    )
+    request = factory.client.chat.completions.calls[0]
+    assert request["tools"] == [
+        {"type": "deepseek_web_search"},
+        {"type": "deepseek_read_url"},
+    ]
+
+
+def test_native_web_requires_at_least_one_tool():
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-flash",
+        "https://api.deepseek.com",
+        client_factory=FakeFactory([]),
+        sleep=SleepRecorder(),
+    )
+    with pytest.raises(ValueError):
+        client.reply_native_web(MESSAGES)
+
+
+@pytest.mark.parametrize("deep_thinking", [False, True])
+def test_native_web_raises_when_server_reports_all_calls_failed(
+    deep_thinking,
+):
+    failed = [
+        {
+            "index": 0,
+            "calls": [
+                {
+                    "type": "deepseek_web_search",
+                    "kind": "search",
+                    "status": "failed",
+                    "error": {"code": "unavailable"},
+                }
+            ],
+        }
+    ]
+    factory = FakeFactory(
+        [
+            _native_response(
+                FakeNativeMessage("暂时搜不了", server_tool_calls=failed)
+            )
+        ]
+    )
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-flash",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+    )
+    with pytest.raises(DeepSeekError, match="native web tools failed"):
+        client.reply_native_web(
+            MESSAGES,
+            use_search=True,
+            deep_thinking=deep_thinking,
+        )
+    assert len(factory.client.chat.completions.calls) == 1
+
+
+def test_native_web_raises_when_model_does_not_use_declared_tools():
+    factory = FakeFactory(
+        [_native_response(FakeNativeMessage("凭已有知识直接回答"))]
+    )
+    client = DeepSeekClient(
+        "sk-x",
+        "deepseek-flash",
+        "https://api.deepseek.com",
+        client_factory=factory,
+        sleep=SleepRecorder(),
+    )
+    with pytest.raises(DeepSeekError, match="were not used"):
+        client.reply_native_web(MESSAGES, use_search=True)

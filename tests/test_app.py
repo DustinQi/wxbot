@@ -83,6 +83,109 @@ def test_build_monitor_wires_web_search_provider(tmp_path, monkeypatch):
     assert web._anysearch_base_url == "https://api.example.com"
 
 
+def test_build_monitor_defaults_to_native_deepseek_with_legacy_fallback(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    config = load_config({**BASE, "LEARNING_ENABLED": "false"})
+    monitor, _ = build_monitor(
+        config, logging.getLogger("test")
+    )
+    chat = monitor._deps.chat
+    assert chat._native_web_tools_enabled is True
+    assert chat._native_web_fallback_enabled is True
+    assert callable(getattr(chat._client, "reply_native_web", None))
+    router = chat._client._tool_executor.__self__
+    assert router._web._provider == "anysearch"
+    assert chat._prompt_builder._native_web_tools_enabled is True
+    prompt = chat._prompt_builder.build("bot-test", "DustinQ")
+    assert "deepseek_web_search" in prompt
+    assert "deepseek_read_url" in prompt
+
+
+def test_build_monitor_native_provider_can_disable_fallback(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "false",
+            "WEB_SEARCH_FALLBACK_ENABLED": "false",
+        }
+    )
+    monitor, _ = build_monitor(
+        config, logging.getLogger("test")
+    )
+    chat = monitor._deps.chat
+    assert chat._native_web_tools_enabled is True
+    assert chat._native_web_fallback_enabled is False
+    router = chat._client._tool_executor.__self__
+    assert router._web._provider == "anysearch"
+
+
+def test_build_monitor_legacy_provider_skips_native_tools(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "false",
+            "WEB_SEARCH_PROVIDER": "anysearch",
+        }
+    )
+    monitor, _ = build_monitor(
+        config, logging.getLogger("test")
+    )
+    chat = monitor._deps.chat
+    assert chat._native_web_tools_enabled is False
+    router = chat._client._tool_executor.__self__
+    assert router._web._provider == "anysearch"
+    prompt = chat._prompt_builder.build("bot-test", "DustinQ")
+    assert "deepseek_read_url" not in prompt
+    assert "web_search" in prompt
+
+
+def test_build_monitor_wires_emoji_settings(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "false",
+            "EMOJI_MAX_PER_REPLY": "2",
+        }
+    )
+    monitor, _ = build_monitor(
+        config, logging.getLogger("test")
+    )
+    chat = monitor._deps.chat
+    assert chat._emoji_enabled is True
+    assert chat._emoji_max_per_reply == 2
+    assert chat._prompt_builder._emoji_enabled is True
+    assert chat._prompt_builder._emoji_max_per_reply == 2
+    prompt = chat._prompt_builder.build("bot-test", "DustinQ")
+    assert "整条回复合计最多 2 个" in prompt
+    assert "[微笑][捂脸][旺柴]" in prompt
+
+    disabled = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "false",
+            "EMOJI_ENABLED": "false",
+        }
+    )
+    disabled_monitor, _ = build_monitor(
+        disabled, logging.getLogger("test")
+    )
+    disabled_chat = disabled_monitor._deps.chat
+    assert disabled_chat._emoji_enabled is False
+    disabled_prompt = disabled_chat._prompt_builder.build(
+        "bot-test", "DustinQ"
+    )
+    assert "不要使用任何 Unicode emoji 或微信内置黄脸代码" in disabled_prompt
+
+
 def test_build_monitor_wires_chat_history_tool(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     config = load_config(

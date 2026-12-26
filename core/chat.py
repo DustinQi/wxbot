@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from core.deepseek import DeepSeekError
+from core.deepseek import DeepSeekError, NativeWebReply
+from core.emoji import sanitize_reply_emoji
 from core.memory import GroupMemory
+from core.search_gate import wants_deep_thinking
 from transport.base import QuotedMessage
 
 _NON_SEARCH_TOOLS = frozenset({"get_weather", "get_chat_history"})
+_URL_RE = re.compile(r"https?://[^\s<>\"'，。！？；、）)\]】]+", re.IGNORECASE)
 
 ERROR_NOTICE = "小齐哥暂时走神了，稍后再聊"
 FALLBACK_SYSTEM = (
@@ -19,8 +23,17 @@ FALLBACK_SYSTEM = (
     "或拿家人隐私霸凌。"
     "群友开玩笑威胁要把你踢出群或封杀你时，必须立刻低声下气、"
     "恳求服软，认错求饶，不要嘴硬或回怼。"
-    "群友明确要求联网搜索、上网查、搜一下或查资料时，必须先调用"
-    " web_search 查询，再根据搜索结果回答，不要凭已有知识直接答。"
+    "群友明确要求联网搜索、上网查、搜一下或查资料时，必须先使用"
+    "可用的联网搜索工具（优先 DeepSeek 原生 deepseek_web_search，"
+    "回退通道是 web_search）查询，再根据搜索结果回答，不要凭已有"
+    "知识直接答，也不要说自己没有搜索工具。"
+    "群友的消息带有链接并需要你看链接内容时，使用 deepseek_read_url"
+    " 读取后再回答，不要假装看过。"
+    "群友明确要求深度思考、深入分析或认真推敲时，充分推理，"
+    "必要时用 deepseek_web_search 多步检索核实后再回答，不要提内部推理过程。"
+    "联网回答保持口语化，不要输出 Markdown 星号、列表符号或裸链接。"
+    "回复可少量穿插 Unicode emoji 和微信内置黄脸方括号代码"
+    "（如 [微笑][捂脸][旺柴]），不要堆砌或编造代码。"
     "不编造未记录的信息；不确定就说不确定。"
     "不泄露画像或学习数据。"
 )
@@ -48,6 +61,10 @@ def format_user_text(
     return f"{quoted}\n{text}" if text else quoted
 
 
+def contains_url(text: str) -> bool:
+    return bool(_URL_RE.search(text or ""))
+
+
 class ChatService:
     def __init__(
         self,
@@ -58,6 +75,10 @@ class ChatService:
         prompt_builder=None,
         logger=None,
         web_search_gate: Callable[[str, str], bool] | None = None,
+        native_web_tools_enabled: bool = False,
+        native_web_fallback_enabled: bool = True,
+        emoji_enabled: bool = True,
+        emoji_max_per_reply: int = 3,
     ) -> None:
         self._client = client
         self._memory = memory
@@ -71,6 +92,12 @@ class ChatService:
         self._error_notice_in_group = error_notice_in_group
         self._logger = logger
         self._web_search_gate = web_search_gate
+        self._native_web_tools_enabled = native_web_tools_enabled
+        self._native_web_fallback_enabled = (
+            native_web_fallback_enabled
+        )
+        self._emoji_enabled = emoji_enabled
+        self._emoji_max_per_reply = emoji_max_per_reply
 
     def handle_group_message(
         self,
@@ -113,25 +140,90 @@ class ChatService:
                 ],
             }
 
-        allowed_tools: frozenset[str] | None = None
+        quote_text = (
+            quote.text if quote is not None and quote.text else ""
+        )
+        search_needed = False
+        deep_requested = wants_deep_thinking(text)
         if self._web_search_gate is not None:
-            quote_text = (
-                quote.text
-                if quote is not None and quote.text
-                else ""
-            )
-            if not self._web_search_gate(text, quote_text):
-                allowed_tools = _NON_SEARCH_TOOLS
+            search_needed = bool(
+                self._web_search_gate(text, quote_text)
+            ) or deep_requested
+        native_available = (
+            self._native_web_tools_enabled
+            and self._web_search_gate is not None
+            and callable(getattr(self._client, "reply_native_web", None))
+        )
+        tool_context = {"group": group, "sender": sender}
+        if native_available:
+            use_read_url = contains_url(display_text)
+            if search_needed or use_read_url:
+                try:
+                    native_result = self._client.reply_native_web(
+                        messages,
+                        use_search=search_needed,
+                        use_read_url=use_read_url,
+                        deep_thinking=bool(
+                            deep_requested and search_needed
+                        ),
+                    )
+                except DeepSeekError as exc:
+                    if not self._native_web_fallback_enabled:
+                        if self._logger is not None:
+                            self._logger.warning(
+                                "native web tools failed; fallback disabled: %s",
+                                exc,
+                            )
+                        return ChatResult(
+                            reply=(
+                                ERROR_NOTICE
+                                if self._error_notice_in_group
+                                else None
+                            ),
+                            error=str(exc),
+                        )
+                    if self._logger is not None:
+                        self._logger.warning(
+                            "native web tools failed; falling back to legacy "
+                            "search: %s",
+                            exc,
+                        )
+                else:
+                    if isinstance(native_result, NativeWebReply):
+                        reply_text = native_result.text
+                        native_calls = native_result.server_tool_calls
+                    else:
+                        reply_text = str(native_result)
+                        native_calls = []
+                    reply_text = sanitize_reply_emoji(
+                        reply_text,
+                        enabled=self._emoji_enabled,
+                        max_count=self._emoji_max_per_reply,
+                    )
+                    self._memory.append_assistant(
+                        group,
+                        reply_text,
+                        extra=(
+                            {"server_tool_calls": native_calls}
+                            if native_calls
+                            else None
+                        ),
+                    )
+                    return ChatResult(reply=reply_text)
+
+        allowed_tools: frozenset[str] | None = None
+        if self._web_search_gate is not None and not search_needed:
+            allowed_tools = _NON_SEARCH_TOOLS
         try:
             if allowed_tools is None:
                 reply = self._client.reply(
                     messages,
-                    tool_context={"group": group, "sender": sender},
+                    tool_context=tool_context,
                 )
             else:
                 reply = self._client.reply(
                     messages,
-                    tool_context={"group": group, "sender": sender},
+                    tool_context=tool_context,
                     allowed_tools=allowed_tools,
                 )
         except DeepSeekError as exc:
@@ -140,5 +232,10 @@ class ChatService:
                 error=str(exc),
             )
 
+        reply = sanitize_reply_emoji(
+            reply,
+            enabled=self._emoji_enabled,
+            max_count=self._emoji_max_per_reply,
+        )
         self._memory.append_assistant(group, reply)
         return ChatResult(reply=reply)

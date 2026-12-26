@@ -123,7 +123,8 @@ def test_web_search_config_defaults():
     assert cfg.web_search_max_results == 5
     assert cfg.web_search_timeout_seconds == 8
     assert cfg.web_search_max_rounds == 3
-    assert cfg.web_search_provider == "anysearch"
+    assert cfg.web_search_provider == "deepseek"
+    assert cfg.web_search_fallback_enabled is True
     assert cfg.anysearch_api_key == ""
     assert cfg.anysearch_base_url == "https://api.anysearch.com"
     assert cfg.chat_history_enabled is True
@@ -131,6 +132,31 @@ def test_web_search_config_defaults():
     assert cfg.chat_history_max_chars == 8000
     assert cfg.refresh_chat_on_stale is True
     assert cfg.refresh_fallback_chat == "DustinQ"
+
+
+def test_emoji_config_defaults_and_validation():
+    cfg = load_config(BASE)
+    assert cfg.emoji_enabled is True
+    assert cfg.emoji_max_per_reply == 3
+    custom = load_config(
+        {
+            **BASE,
+            "EMOJI_ENABLED": "false",
+            "EMOJI_MAX_PER_REPLY": "5",
+        }
+    )
+    assert custom.emoji_enabled is False
+    assert custom.emoji_max_per_reply == 5
+    assert (
+        load_config({**BASE, "EMOJI_MAX_PER_REPLY": "0"})
+        .emoji_max_per_reply
+        == 0
+    )
+    for value in ("-1", "11", "x"):
+        with pytest.raises(ConfigError):
+            load_config({**BASE, "EMOJI_MAX_PER_REPLY": value})
+    with pytest.raises(ConfigError):
+        load_config({**BASE, "EMOJI_ENABLED": "maybe"})
 
 
 def test_web_search_provider_config():
@@ -145,8 +171,26 @@ def test_web_search_provider_config():
     assert cfg.web_search_provider == "bing"
     assert cfg.anysearch_api_key == "as_sk_test"
     assert cfg.anysearch_base_url == "https://api.example.com/"
+    for provider in ("deepseek", " AnySearch "):
+        cfg = load_config(
+            {**BASE, "WEB_SEARCH_PROVIDER": provider}
+        )
+        assert cfg.web_search_provider == provider.strip().lower()
+        assert cfg.web_search_fallback_enabled is True
+    disabled = load_config(
+        {
+            **BASE,
+            "WEB_SEARCH_PROVIDER": "deepseek",
+            "WEB_SEARCH_FALLBACK_ENABLED": "false",
+        }
+    )
+    assert disabled.web_search_fallback_enabled is False
     with pytest.raises(ConfigError):
         load_config({**BASE, "WEB_SEARCH_PROVIDER": "bogus"})
+    with pytest.raises(ConfigError):
+        load_config(
+            {**BASE, "WEB_SEARCH_FALLBACK_ENABLED": "maybe"}
+        )
 
 
 def test_chat_history_config_validation():
