@@ -47,9 +47,9 @@ class Config:
     style_corpus_max_chars: int
     style_imitate_users: tuple[str, ...]
     learning_check_seconds: float
-    learning_weekly_day: int
-    learning_weekly_hour: int
+    learning_daily_hour: int
     primary_users: tuple[str, ...]
+    member_aliases: tuple[tuple[str, ...], ...]
     member_daily_limit: int
     quota_notice_enabled: bool
     quota_file: str
@@ -63,6 +63,18 @@ class Config:
     web_search_fallback_enabled: bool
     anysearch_api_key: str
     anysearch_base_url: str
+    image_search_enabled: bool
+    image_search_max_results: int
+    image_search_timeout_seconds: float
+    image_rules_enabled: bool
+    image_soft_daily_limit: int
+    image_soft_cooldown_seconds: float
+    image_soft_rule_cooldown_seconds: float
+    image_rules_file: str
+    image_rule_state_file: str
+    morning_greeting_enabled: bool
+    morning_greeting_file: str
+    morning_greeting_state_file: str
     chat_history_enabled: bool
     chat_history_max_hours: int
     chat_history_max_chars: int
@@ -72,6 +84,14 @@ class Config:
     max_reply_chars: int
     emoji_enabled: bool
     emoji_max_per_reply: int
+    voice_enabled: bool
+    voice_tts_voice: str
+    voice_max_chars: int
+    voice_max_seconds: float
+    voice_tts_timeout_seconds: float
+    voice_gain_db: float
+    voice_input_device: str
+    voice_output_device: str
     send_settle_seconds: float
     debug_save_captures: bool
     capture_dir: str
@@ -178,6 +198,36 @@ def _list(
     return tuple(part.strip() for part in raw.split(",") if part.strip())
 
 
+def _alias_groups(
+    env: Mapping[str, str], key: str
+) -> tuple[tuple[str, ...], ...]:
+    raw = env.get(key, "")
+    groups: list[tuple[str, ...]] = []
+    seen: set[str] = set()
+    for part in raw.replace("；", ";").split(";"):
+        names = tuple(
+            name.strip()
+            for name in part.replace("，", ",").split(",")
+            if name.strip()
+        )
+        names = tuple(dict.fromkeys(names))
+        if not names:
+            continue
+        if len(names) < 2:
+            raise ConfigError(
+                f"{key} 每组至少需要两个名字，用逗号分隔"
+            )
+        duplicate = seen.intersection(names)
+        if duplicate:
+            raise ConfigError(
+                f"{key} 同一个名字不能出现在多组: "
+                + "、".join(sorted(duplicate))
+            )
+        seen.update(names)
+        groups.append(names)
+    return tuple(groups)
+
+
 def load_config(env: Mapping[str, str]) -> Config:
     deepseek_api_key = _required(env, "DEEPSEEK_API_KEY")
     bot_nickname = _required(env, "BOT_NICKNAME")
@@ -218,7 +268,7 @@ def load_config(env: Mapping[str, str]) -> Config:
             env, "LEARNING_STORE_CHAT_LOG", True
         ),
         chat_log_dir=_str(env, "CHAT_LOG_DIR", "runtime/chat_log"),
-        learning_retention_days=_int(env, "LEARNING_RETENTION_DAYS", 7),
+        learning_retention_days=_int(env, "LEARNING_RETENTION_DAYS", 15),
         learning_max_messages=_int(env, "LEARNING_MAX_MESSAGES", 200000),
         learning_excluded_members=_list(env, "LEARNING_EXCLUDED_MEMBERS"),
         learning_warmup_days=_int(env, "LEARNING_WARMUP_DAYS", 3),
@@ -237,7 +287,7 @@ def load_config(env: Mapping[str, str]) -> Config:
         persona_path=_str(
             env, "PERSONA_PATH", "prompts/persona.md"
         ),
-        prompt_max_chars=_int(env, "PROMPT_MAX_CHARS", 5000),
+        prompt_max_chars=_int(env, "PROMPT_MAX_CHARS", 7500),
         style_enabled=_bool(env, "STYLE_ENABLED", True),
         style_corpus_dir=_str(env, "STYLE_CORPUS_DIR", "corpus"),
         style_dir=_str(env, "STYLE_DIR", "runtime/style"),
@@ -255,13 +305,11 @@ def load_config(env: Mapping[str, str]) -> Config:
         learning_check_seconds=_float(
             env, "LEARNING_CHECK_SECONDS", 300.0, minimum=1.0
         ),
-        learning_weekly_day=_bounded_int(
-            env, "LEARNING_WEEKLY_DAY", 0, minimum=0, maximum=6
-        ),
-        learning_weekly_hour=_bounded_int(
-            env, "LEARNING_WEEKLY_HOUR", 0, minimum=0, maximum=23
+        learning_daily_hour=_bounded_int(
+            env, "LEARNING_DAILY_HOUR", 0, minimum=0, maximum=23
         ),
         primary_users=primary_users,
+        member_aliases=_alias_groups(env, "MEMBER_ALIASES"),
         member_daily_limit=_int(env, "MEMBER_DAILY_LIMIT", 50),
         quota_notice_enabled=_bool(env, "QUOTA_NOTICE_ENABLED", True),
         quota_file=_str(env, "QUOTA_FILE", "runtime/quota.json"),
@@ -285,11 +333,63 @@ def load_config(env: Mapping[str, str]) -> Config:
         anysearch_base_url=_str(
             env, "ANYSEARCH_BASE_URL", "https://api.anysearch.com"
         ),
+        image_search_enabled=_bool(
+            env, "IMAGE_SEARCH_ENABLED", False
+        ),
+        image_search_max_results=_bounded_int(
+            env,
+            "IMAGE_SEARCH_MAX_RESULTS",
+            6,
+            minimum=1,
+            maximum=10,
+        ),
+        image_search_timeout_seconds=_float(
+            env, "IMAGE_SEARCH_TIMEOUT_SECONDS", 20.0, minimum=1.0
+        ),
+        image_rules_enabled=_bool(
+            env, "IMAGE_RULES_ENABLED", False
+        ),
+        image_soft_daily_limit=_int(
+            env, "IMAGE_SOFT_DAILY_LIMIT", 30
+        ),
+        image_soft_cooldown_seconds=_float(
+            env,
+            "IMAGE_SOFT_COOLDOWN_SECONDS",
+            300.0,
+            minimum=0.0,
+        ),
+        image_soft_rule_cooldown_seconds=_float(
+            env,
+            "IMAGE_SOFT_RULE_COOLDOWN_SECONDS",
+            600.0,
+            minimum=0.0,
+        ),
+        image_rules_file=_str(
+            env, "IMAGE_RULES_FILE", "prompts/image_rules.json"
+        ),
+        image_rule_state_file=_str(
+            env,
+            "IMAGE_RULE_STATE_FILE",
+            "runtime/image_rules_state.json",
+        ),
+        morning_greeting_enabled=_bool(
+            env, "MORNING_GREETING_ENABLED", False
+        ),
+        morning_greeting_file=_str(
+            env,
+            "MORNING_GREETING_FILE",
+            "prompts/morning_greeting.json",
+        ),
+        morning_greeting_state_file=_str(
+            env,
+            "MORNING_GREETING_STATE_FILE",
+            "runtime/morning_greeting_state.json",
+        ),
         chat_history_enabled=_bool(
             env, "CHAT_HISTORY_ENABLED", True
         ),
         chat_history_max_hours=_bounded_int(
-            env, "CHAT_HISTORY_MAX_HOURS", 24, minimum=1, maximum=168
+            env, "CHAT_HISTORY_MAX_HOURS", 360, minimum=1, maximum=360
         ),
         chat_history_max_chars=_bounded_int(
             env, "CHAT_HISTORY_MAX_CHARS", 8000, minimum=200, maximum=8000
@@ -305,6 +405,28 @@ def load_config(env: Mapping[str, str]) -> Config:
         emoji_enabled=_bool(env, "EMOJI_ENABLED", True),
         emoji_max_per_reply=_bounded_int(
             env, "EMOJI_MAX_PER_REPLY", 3, minimum=0, maximum=10
+        ),
+        voice_enabled=_bool(env, "VOICE_ENABLED", False),
+        voice_tts_voice=_str(env, "VOICE_TTS_VOICE", "tide"),
+        voice_max_chars=_int(env, "VOICE_MAX_CHARS", 180),
+        voice_max_seconds=_float(
+            env, "VOICE_MAX_SECONDS", 55.0, minimum=1.0, maximum=60.0
+        ),
+        voice_tts_timeout_seconds=_float(
+            env,
+            "VOICE_TTS_TIMEOUT_SECONDS",
+            30.0,
+            minimum=1.0,
+            maximum=120.0,
+        ),
+        voice_gain_db=_float(
+            env, "VOICE_GAIN_DB", 30.0, minimum=0.0, maximum=60.0
+        ),
+        voice_input_device=_str(
+            env, "VOICE_INPUT_DEVICE", "BlackHole 2ch"
+        ),
+        voice_output_device=_str(
+            env, "VOICE_OUTPUT_DEVICE", "Apple Virtual Sound Device"
         ),
         send_settle_seconds=_float(env, "SEND_SETTLE_SECONDS", 0.8, minimum=0.0),
         debug_save_captures=_bool(env, "DEBUG_SAVE_CAPTURES", False),

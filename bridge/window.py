@@ -7,6 +7,7 @@ from typing import Any
 WECHAT_BUNDLE_ID = "com.tencent.xinWeChat"
 VIEWER_MIN_WINDOW_SIZE = 200.0
 VIEWER_TITLE_TOKENS = ("图片", "视频")
+STICKER_PREVIEW_LAYER = 3
 
 
 @dataclass(frozen=True)
@@ -60,7 +61,8 @@ def select_viewer_window(
     for window in windows:
         if window.get("kCGWindowOwnerPID") != pid:
             continue
-        if window.get("kCGWindowLayer") != 0:
+        layer = window.get("kCGWindowLayer")
+        if layer not in (0, STICKER_PREVIEW_LAYER):
             continue
         if not window.get("kCGWindowIsOnscreen"):
             continue
@@ -70,7 +72,10 @@ def select_viewer_window(
         if number in excluded:
             continue
         title = str(window.get("kCGWindowName") or "")
-        if not any(token in title for token in VIEWER_TITLE_TOKENS):
+        is_sticker_preview = layer == STICKER_PREVIEW_LAYER and not title
+        if not is_sticker_preview and not any(
+            token in title for token in VIEWER_TITLE_TOKENS
+        ):
             continue
         bounds = window.get("kCGWindowBounds") or {}
         width = float(bounds.get("Width", 0))

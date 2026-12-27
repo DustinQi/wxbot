@@ -249,6 +249,38 @@ class ProfileStore:
                 lines.append(f"- {text}")
         return "\n".join(lines)
 
+    def preferred_name(self, group: str, sender: str) -> str:
+        """Return the alias that best matches the member's profile summary.
+
+        Prefer an explicit "别名/称呼" fact that also appears in the summary
+        (e.g. 7姐 for 1.5的小黄车).  This avoids using raw OCR nicknames or
+        derived spellings.  Fall back to the stored member key, then sender.
+        """
+        data = self.load(group)
+        key, member = self._get_member(data, sender)
+        if key is None or member is None:
+            return str(sender).strip()
+        summary = str(member.get("summary") or "")
+        aliases: list[str] = []
+        for fact in member.get("facts") or []:
+            text = str(fact.get("text") or "").strip()
+            match = re.match(
+                r"^(?:别名\s*[/／]\s*称呼|别名|称呼)\s*[:：]\s*(.*)$",
+                text,
+            )
+            if not match:
+                continue
+            body = re.split(r"[。；;]", match.group(1), maxsplit=1)[0]
+            for part in re.split(r"[、,，/／]", body):
+                alias = re.sub(r"[（(].*?[)）]", "", part).strip()
+                alias = alias.strip("「」『』\"“”")
+                if alias and alias not in aliases:
+                    aliases.append(alias)
+        for alias in aliases:
+            if alias in summary:
+                return alias
+        return key
+
     def roster(self, group: str, max_members: int = 12) -> str:
         data = self.load(group)
         lines: list[str] = []

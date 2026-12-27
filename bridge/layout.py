@@ -141,6 +141,24 @@ def canonical_sender(name: str, known: Sequence[str]) -> str:
     return best[1]
 
 
+def canonical_member_alias(
+    name: str, alias_groups: Sequence[Sequence[str]]
+) -> str:
+    """Map any configured alias to the group's canonical member name."""
+    target = normalize_sender(name)
+    if not target:
+        return name
+    for group in alias_groups:
+        names = tuple(
+            str(alias).strip()
+            for alias in group
+            if str(alias).strip()
+        )
+        if any(normalize_sender(alias) == target for alias in names):
+            return names[0]
+    return name
+
+
 def mentions_bot(
     text: str, nickname: str, aliases: Sequence[str] = ()
 ) -> bool:

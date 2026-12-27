@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from bridge.layout import (
@@ -17,6 +18,7 @@ from bridge.layout import (
     split_quote_label,
 )
 from bridge.models import OcrRow
+from bridge.voice_actions import VoiceMessageSender
 from bridge.window import WindowInfo, image_to_screen
 
 SEND_BUTTON_ATTEMPTS = 3
@@ -45,6 +47,7 @@ class ActionDeps:
     quote_fallback_mention: bool = True
     logger: logging.Logger | None = None
     capture_screen: Callable[[], tuple[Any, float, float]] | None = None
+    paste_image: Callable[[str], None] | None = None
 
 
 @dataclass(frozen=True)
@@ -313,8 +316,22 @@ def quote_card_close_point(
 
 
 class Sender:
-    def __init__(self, deps: ActionDeps) -> None:
+    def __init__(
+        self,
+        deps: ActionDeps,
+        *,
+        voice_input_device: str = "BlackHole 2ch",
+        voice_output_device: str = "Apple Virtual Sound Device",
+    ) -> None:
         self._deps = deps
+        self._voice_sender = VoiceMessageSender(
+            deps,
+            input_device=voice_input_device,
+            output_device=voice_output_device,
+        )
+
+    def send_voice(self, audio_path: str) -> bool:
+        return self._voice_sender.send(audio_path)
 
     def _warn(self, message: str) -> None:
         if self._deps.logger is not None:
@@ -496,3 +513,64 @@ class Sender:
                     text = f"@{sender} {text}"
 
         return self._send_prepared(text, quoted, window)
+
+    def send_image(self, image_path: str) -> bool:
+        deps = self._deps
+        path = Path(image_path)
+        if not path.is_file() or path.stat().st_size <= 0:
+            self._warn("image file missing or empty; not sending")
+            return False
+        paste_image = getattr(deps, "paste_image", None)
+        if paste_image is None:
+            self._warn("image paste is not wired; cannot send image")
+            return False
+        window = deps.get_window()
+        if window is None:
+            return False
+        try:
+            deps.activate()
+            deps.ensure_unminimized(window)
+            deps.sleep(0.3)
+            input_x, input_y = input_click_point(window)
+            deps.click(input_x, input_y)
+            deps.sleep(0.1)
+            deps.clear_input()
+            deps.sleep(0.05)
+            paste_image(str(path))
+            deps.sleep(0.8)
+
+            button = None
+            width = height = 0
+            for attempt in range(SEND_BUTTON_ATTEMPTS):
+                image = deps.capture_region(window)
+                rows = deps.ocr(image)
+                width, height = deps.image_size(image)
+                chat_left = width * deps.chat_pane_x_ratio
+                button = find_send_button(
+                    rows,
+                    input_top=height * INPUT_AREA_RATIO,
+                    min_x=chat_left + 0.55 * (width - chat_left),
+                )
+                if button is not None:
+                    break
+                if attempt + 1 < SEND_BUTTON_ATTEMPTS:
+                    deps.sleep(SEND_BUTTON_RETRY_SLEEP_S)
+            if button is None:
+                deps.clear_input()
+                self._warn(
+                    "send button not found after image paste; cleared draft"
+                )
+                return False
+            send_x, send_y = send_button_click_point(
+                window, button, width, height
+            )
+            deps.click(send_x, send_y)
+            deps.sleep(deps.settle_s + 0.3)
+            return True
+        except Exception as exc:  # noqa: BLE001 - image send result
+            self._warn(f"image send failed: {exc}")
+            try:
+                deps.clear_input()
+            except Exception:
+                pass
+            return False

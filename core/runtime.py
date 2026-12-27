@@ -14,14 +14,21 @@ from bridge.layout import (
 from config import Config
 from core.chat import ChatService
 from core.collector import ChatCollector
+from core.image_search import ImageRequest, parse_image_request
 from core.quota import QUOTA_NOTICE, QuotaStore
 from core.split import split_reply
+from core.voice import (
+    VoiceStyle,
+    parse_voice_style,
+    synthesize_voice,
+)
 from transport.base import Message, Transport
 
 EMPTY_MENTION_PROMPT = (
     "（只@了你，没说想干嘛；主动问一下我想干嘛，"
     "简短一句，用你平时的语言风格）"
 )
+IMAGE_SEARCH_FAILED_NOTICE = "搜图没搜到合适的，换个说法再叫我。"
 
 
 @dataclass(frozen=True)
@@ -40,6 +47,9 @@ class BotRuntime:
         logger: logging.Logger,
         collector: ChatCollector | None = None,
         quota: QuotaStore | None = None,
+        image_search: object | None = None,
+        image_rules: object | None = None,
+        morning_greeting: object | None = None,
     ) -> None:
         self._transport = transport
         self._chat = chat
@@ -47,6 +57,9 @@ class BotRuntime:
         self._logger = logger
         self._collector = collector
         self._quota = quota
+        self._image_search = image_search
+        self._image_rules = image_rules
+        self._morning_greeting = morning_greeting
         self._pending: deque[PendingMessage] = deque()
 
     @property
@@ -103,6 +116,8 @@ class BotRuntime:
                     len(message.quote.text),
                     bool(message.quote.image_data_url),
                 )
+            if self._morning_greeting is not None:
+                self._maybe_send_morning_greeting(message)
             if not message.is_at_me:
                 continue
             cleaned = strip_bot_mentions(
@@ -153,6 +168,108 @@ class BotRuntime:
                 continue
             self._pending.append(PendingMessage(message, cleaned))
 
+    def _try_send_voice(
+        self,
+        message: Message,
+        voice_text: str,
+        voice_style: VoiceStyle | None = None,
+    ) -> bool:
+        config = self._config
+        style = voice_style or VoiceStyle()
+        try:
+            audio = synthesize_voice(
+                voice_text,
+                api_key=config.deepseek_api_key,
+                base_url=config.deepseek_base_url,
+                voice=config.voice_tts_voice,
+                max_seconds=config.voice_max_seconds,
+                max_chars=config.voice_max_chars,
+                timeout_s=config.voice_tts_timeout_seconds,
+                gain_db=config.voice_gain_db,
+                voice_style=style,
+            )
+        except Exception as exc:  # noqa: BLE001 - fall back to text
+            self._logger.warning(
+                "voice synthesis failed; falling back to text: %s", exc
+            )
+            return False
+
+        try:
+            send_voice = getattr(self._transport, "send_voice", None)
+            if send_voice is None:
+                self._logger.warning(
+                    "transport has no voice support; falling back to text"
+                )
+                return False
+            ok = bool(send_voice(message.group, str(audio.path)))
+        except Exception as exc:  # noqa: BLE001 - fall back to text
+            self._logger.warning(
+                "voice send failed; falling back to text: %s", exc
+            )
+            return False
+        finally:
+            audio.path.unlink(missing_ok=True)
+
+        if ok:
+            self._logger.info(
+                "voice sent group=%s voice=%s pitch=%+.2f speed=%.2f "
+                "chars=%d seconds=%.2f",
+                message.group,
+                style.voice_id or "default",
+                style.pitch_semitones,
+                style.speed,
+                len(audio.text),
+                audio.seconds,
+            )
+            return True
+        self._logger.warning("voice send returned false; falling back to text")
+        return False
+
+    def _try_send_image(
+        self, message: Message, request: ImageRequest
+    ) -> bool:
+        service = self._image_search
+        if service is None:
+            return False
+        prepared = None
+        try:
+            prepared = service.prepare(request)
+            if prepared is None:
+                self._logger.info(
+                    "image search found no selected image query=%s",
+                    request.search_query,
+                )
+                return False
+            send_image = getattr(self._transport, "send_image", None)
+            if send_image is None:
+                self._logger.warning(
+                    "transport has no image support; fallback to text"
+                )
+                return False
+            ok = bool(
+                send_image(message.group, str(prepared.path))
+            )
+            if ok:
+                self._logger.info(
+                    "image sent group=%s provider=%s title=%s",
+                    message.group,
+                    prepared.candidate.provider or "?",
+                    prepared.candidate.title[:80],
+                )
+            else:
+                self._logger.warning(
+                    "image send returned false; fallback to text"
+                )
+            return ok
+        except Exception:
+            self._logger.exception(
+                "image reply failed; fallback to text"
+            )
+            return False
+        finally:
+            if prepared is not None:
+                prepared.cleanup()
+
     def tick(self) -> None:
         config = self._config
         batch = self._transport.poll()
@@ -164,6 +281,74 @@ class BotRuntime:
             pending = self._pending.popleft()
             message = pending.message
             started = time.monotonic()
+            image_request = parse_image_request(pending.text)
+            if (
+                image_request is not None
+                and self._image_search is not None
+            ):
+                sent_image = self._try_send_image(
+                    message, image_request
+                )
+                if not sent_image:
+                    sent_fallback = self._send_with_quote(
+                        message, IMAGE_SEARCH_FAILED_NOTICE
+                    )
+                    self._logger.info(
+                        "image search fallback group=%s sender=%s "
+                        "query=%s ok=%s",
+                        message.group,
+                        message.sender,
+                        image_request.search_query,
+                        sent_fallback,
+                    )
+                self._logger.info(
+                    "image reply group=%s sender=%s query=%s "
+                    "elapsed=%.2fs",
+                    message.group,
+                    message.sender,
+                    image_request.search_query,
+                    time.monotonic() - started,
+                )
+                batch = self._transport.poll()
+                if batch is not None:
+                    self._ingest(batch)
+                continue
+            if (
+                self._image_rules is not None
+                and self._image_search is not None
+            ):
+                candidate = self._image_rules.consider(
+                    message.group, pending.text
+                )
+                if candidate is not None:
+                    soft_request = ImageRequest(
+                        query=candidate.query,
+                        sticker=False,
+                        original=pending.text,
+                    )
+                    if self._try_send_image(
+                        message, soft_request
+                    ):
+                        self._image_rules.mark_sent(
+                            message.group, candidate.rule_id
+                        )
+                        self._logger.info(
+                            "image rule sent group=%s id=%s "
+                            "query=%s elapsed=%.2fs",
+                            message.group,
+                            candidate.rule_id,
+                            candidate.query,
+                            time.monotonic() - started,
+                        )
+                        batch = self._transport.poll()
+                        if batch is not None:
+                            self._ingest(batch)
+                        continue
+                    self._logger.info(
+                        "image rule produced no image; "
+                        "falling through to text reply id=%s",
+                        candidate.rule_id,
+                    )
             if message.quote is not None:
                 result = self._chat.handle_group_message(
                     message.group,
@@ -193,6 +378,14 @@ class BotRuntime:
             )
             if result.error:
                 self._logger.error("chat error: %s", result.error)
+            voice_style = parse_voice_style(pending.text) or VoiceStyle()
+            if result.voice_text and self._try_send_voice(
+                message, result.voice_text, voice_style
+            ):
+                batch = self._transport.poll()
+                if batch is not None:
+                    self._ingest(batch)
+                continue
             if not result.reply:
                 continue
 
@@ -224,6 +417,27 @@ class BotRuntime:
                 batch = self._transport.poll()
                 if batch is not None:
                     self._ingest(batch)
+
+    def _maybe_send_morning_greeting(
+        self, message: Message
+    ) -> None:
+        try:
+            greeting = self._morning_greeting.consider(message)
+            if greeting is None:
+                return
+            sent = self._send_with_quote(message, greeting.text)
+            self._morning_greeting.record_result(greeting, sent)
+            self._logger.info(
+                "morning greeting group=%s sender=%s recipient=%s "
+                "holiday=%s sent=%s",
+                greeting.group,
+                greeting.sender,
+                greeting.recipient,
+                greeting.holiday or "-",
+                sent,
+            )
+        except Exception:
+            self._logger.exception("morning greeting failed")
 
     def run_forever(self, sleep: Callable[[float], None]) -> None:
         delays = (1.0, 2.0, 5.0, 10.0, 30.0)

@@ -1,8 +1,11 @@
 from core.chat import ChatService, contains_url
 from core.deepseek import DeepSeekError, NativeWebReply
+from core.history_tools import CHAT_HISTORY_TOOL_NAMES
 from core.memory import GroupMemory
 from core.search_gate import needs_web_search
 from transport.base import QuotedMessage
+
+NON_SEARCH_TOOLS = {"get_weather", *CHAT_HISTORY_TOOL_NAMES}
 
 
 class FakeDeepSeek:
@@ -43,6 +46,75 @@ def test_success_passes_system_and_prefixed_history():
     assert fake.last_messages[1]["content"] == "[Alice] 你好"
 
 
+def test_voice_request_switches_prompt_and_returns_voice_text():
+    fake = FakeDeepSeek("晚安，明天见 😴")
+    mem = GroupMemory(2, 30, clock=lambda: 0.0)
+    svc = ChatService(
+        fake,
+        mem,
+        "sys",
+        voice_enabled=True,
+    )
+    result = svc.handle_group_message("g1", "Alice", "发条语音说晚安")
+    assert result.voice_text == "晚安，明天见"
+    assert result.reply == "晚安，明天见"
+    assert "本轮语音模式" in fake.last_messages[0]["content"]
+    assert mem.get_messages("g1")[-1]["content"] == "晚安，明天见"
+
+
+def test_voice_request_ignored_when_voice_disabled():
+    fake = FakeDeepSeek("晚安")
+    svc = ChatService(fake, GroupMemory(2, 30), "sys")
+    result = svc.handle_group_message("g1", "Alice", "发条语音说晚安")
+    assert result.voice_text is None
+    assert "本轮语音模式" not in fake.last_messages[0]["content"]
+
+
+def test_voice_request_accepts_listen_to_your_voice_phrase():
+    fake = FakeDeepSeek("晚上好，今天过得怎么样？")
+    svc = ChatService(
+        fake, GroupMemory(2, 30), "sys", voice_enabled=True
+    )
+    result = svc.handle_group_message(
+        "g1",
+        "Alice",
+        "我想听你的声音，说句话给我听听",
+    )
+    assert result.voice_text == "晚上好，今天过得怎么样？"
+    assert "本轮语音模式" in fake.last_messages[0]["content"]
+
+
+def test_negated_voice_request_does_not_enter_voice_mode():
+    fake = FakeDeepSeek("好")
+    svc = ChatService(
+        fake, GroupMemory(2, 30), "sys", voice_enabled=True
+    )
+    result = svc.handle_group_message("g1", "Alice", "别发语音，打字")
+    assert result.voice_text is None
+    assert "本轮语音模式" not in fake.last_messages[0]["content"]
+
+
+def test_native_search_reply_can_be_voice_requested():
+    fake = FakeNativeDeepSeek(
+        native_result=NativeWebReply(
+            "今天有雨，带伞 😴", server_tool_calls=[]
+        )
+    )
+    svc = ChatService(
+        fake,
+        GroupMemory(2, 30),
+        "sys",
+        web_search_gate=lambda text, quote: True,
+        native_web_tools_enabled=True,
+        voice_enabled=True,
+    )
+    result = svc.handle_group_message(
+        "g1", "Alice", "用语音说一下今天天气"
+    )
+    assert result.reply == "今天有雨，带伞"
+    assert result.voice_text == "今天有雨，带伞"
+
+
 def test_second_turn_includes_assistant_history():
     fake = FakeDeepSeek("你好呀")
     mem = GroupMemory(2, 30, clock=lambda: 0.0)
@@ -72,6 +144,11 @@ def test_fallback_system_prompt_uses_new_persona():
 
     assert "小齐哥" in FALLBACK_SYSTEM
     assert "真实群成员" in FALLBACK_SYSTEM or "诗人" in FALLBACK_SYSTEM
+    assert "独立的群成员" in FALLBACK_SYSTEM
+    assert "从小一起长大" in FALLBACK_SYSTEM
+    assert "潜移默化的影响" in FALLBACK_SYSTEM
+    assert "真实身世" in FALLBACK_SYSTEM
+    assert "六耳猕猴" not in FALLBACK_SYSTEM
     assert "机器人" in FALLBACK_SYSTEM
     assert "AI 助手" not in FALLBACK_SYSTEM
     assert "亲密朋友" in FALLBACK_SYSTEM
@@ -81,6 +158,9 @@ def test_fallback_system_prompt_uses_new_persona():
     assert "恳求" in FALLBACK_SYSTEM
     assert "不编造" in FALLBACK_SYSTEM
     assert "不泄露" in FALLBACK_SYSTEM
+    assert "多数回复一两句、尽量单段" in FALLBACK_SYSTEM
+    assert "偶尔可以只用一句口头禅或一个表情" in FALLBACK_SYSTEM
+    assert "不能只发表情" in FALLBACK_SYSTEM
 
 
 def test_error_notice_disabled_returns_none():
@@ -256,7 +336,7 @@ def test_chat_gate_disables_web_search_for_chat():
         web_search_gate=lambda text, quote_text: False,
     )
     svc.handle_group_message("g1", "Alice", "写首诗")
-    assert fake.last_allowed_tools == {"get_weather", "get_chat_history"}
+    assert fake.last_allowed_tools == NON_SEARCH_TOOLS
 
 
 def test_chat_gate_keeps_all_tools_when_search_needed():
@@ -492,10 +572,7 @@ def test_native_mode_uses_legacy_for_chat_without_search_or_url():
     assert result.reply == "行"
     assert fake.native_calls == []
     assert len(fake.legacy_calls) == 1
-    assert fake.last_legacy_allowed_tools == {
-        "get_weather",
-        "get_chat_history",
-    }
+    assert fake.last_legacy_allowed_tools == NON_SEARCH_TOOLS
 
 
 def test_native_disabled_keeps_legacy_search_path():
@@ -558,10 +635,7 @@ def test_native_url_failure_fallback_does_not_expose_local_web_search():
     )
     assert result.reply == "看不了链接"
     assert fake.native_calls == [(False, True)]
-    assert fake.last_legacy_allowed_tools == {
-        "get_weather",
-        "get_chat_history",
-    }
+    assert fake.last_legacy_allowed_tools == NON_SEARCH_TOOLS
 
 
 def test_native_failure_without_fallback_returns_error_notice():
@@ -665,10 +739,7 @@ def test_native_explicit_no_search_wins_over_deep_directive():
     assert fake.native_calls == []
     assert fake.deep_flags == []
     assert len(fake.legacy_calls) == 1
-    assert fake.last_legacy_allowed_tools == {
-        "get_weather",
-        "get_chat_history",
-    }
+    assert fake.last_legacy_allowed_tools == NON_SEARCH_TOOLS
 
 
 def test_native_question_about_deep_thinking_does_not_enable_it():
@@ -748,7 +819,7 @@ def test_chat_removes_emoji_when_disabled():
 
 
 def test_native_reply_emoji_is_sanitized_and_metadata_kept():
-    native = _native_result("搞定😂👍❤️🎉[微笑]")
+    native = _native_result("搞定😂👍❤️🎉[微笑] #求你了")
     calls = native.server_tool_calls
     fake = FakeNativeDeepSeek(native_result=native)
     mem = GroupMemory(2, 30, clock=lambda: 0.0)
@@ -768,6 +839,20 @@ def test_native_reply_emoji_is_sanitized_and_metadata_kept():
     stored = mem.get_messages("g1")[-1]
     assert stored["content"] == "搞定😂👍❤️"
     assert stored["server_tool_calls"] == calls
+
+
+def test_chat_strips_hashtag_artifacts_and_restores_ocr_interjection():
+    fake = FakeDeepSeek("少嘴硬 #求你了")
+    mem = GroupMemory(2, 30, clock=lambda: 0.0)
+    svc = ChatService(fake, mem, "sys")
+    first = svc.handle_group_message("g1", "Alice", "哼")
+    assert first.reply == "少嘴硬"
+    assert mem.get_messages("g1")[-1]["content"] == "少嘴硬"
+
+    fake.reply_text = "#，逆子"
+    second = svc.handle_group_message("g1", "Alice", "再说一次")
+    assert second.reply == "艹，逆子"
+    assert mem.get_messages("g1")[-1]["content"] == "艹，逆子"
 
 
 def test_contains_url_accepts_http_urls_and_rejects_plain_text():

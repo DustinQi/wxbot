@@ -2,12 +2,14 @@
 
 ## 待办工作项
 
-### TODO-2026-12-23：正式群聊天日志只保留 1 天 + 每天 00:00 学习前一天记录
+### TODO-2026-12-23：正式群聊天日志保留期 + 每天 00:00 学习前一天记录
 
-- 状态：**已完成（2026-12-23 18:35）**。用户当天改为：聊天日志保留 7 天；每周一 00:00
-  学习上一个完整周；学习产出包含语言风格 + 近 7 天群聊关键近况；实现见下方「最新更新」。
-  设计 `docs/superpowers/specs/2026-12-23-wxbot-weekly-learning-design.md`，计划
-  `docs/superpowers/plans/2026-12-23-wxbot-weekly-learning.md`。
+- 状态：**已完成；2026-12-27 19:25 按要求改为保留 15 天并新增 15 天内关键词
+  搜索/上下文工具**。2026-12-23 曾改为聊天日志保留 7 天 + 每周一 00:00 学习上周；
+  2026-12-27 起改为**每天 00:00 学习前一个自然日**；保留期从 7 天改为 **15 天**，
+  当前实现见下方 2026-12-27 的「最新更新」。原周度设计
+  `docs/superpowers/specs/2026-12-23-wxbot-weekly-learning-design.md` 与计划
+  `docs/superpowers/plans/2026-12-23-wxbot-weekly-learning.md` 仅作历史记录。
 
 ### TODO-2026-12-23-WebSearch：网络搜索能力弱（NBA 赛程类查询搜不到）
 
@@ -22,6 +24,483 @@
   当前时间）。
 - 复现：2026-12-23 问 `@小齐哥 明天（12-24）火箭打76人几点/谁赢`，对比直接调用
   `web_search("2026-12-24 NBA 火箭 76人 赛程")` 的返回结果。
+
+## 最新更新（2026-12-27 22:30：早安功能上线；08:30–09:00 第一位非 @ 群友）
+
+- 用户确认规则：称呼用画像的常用称呼；窗口内第一条 @机器人 的命令不算，跳过；
+  只对启动后实际收到的消息生效，不从日志补发；同日多个节日只选一个主要的；
+  名句用固定库、随机抽，作者按通行译名署“加西亚·马尔克斯”。
+- 配置：`MORNING_GREETING_ENABLED`（默认 false，宿主/guest `.env` 已设 true）、
+  `MORNING_GREETING_FILE=prompts/morning_greeting.json`、
+  `MORNING_GREETING_STATE_FILE=runtime/morning_greeting_state.json`。
+- `core/morning_greeting.py`：本地时间 **08:30:00 ≤ t < 09:00:00**；每个群每天最多
+  一次；`message.is_at_me`（含引用机器人）不算候选，继续等下一个非 @ 消息；
+  sender 是 OCR 占位名“群成员”时也跳过。触发后引用该消息，发：
+  `小齐哥向{称呼}道早安～`、有节日时 `今天是{节日}，…{称呼}…` 一句、
+  最后 `“{名句}”——加西亚·马尔克斯`。节日行当天无节日就整行省略，不加空行。
+- 常用称呼走 `ProfileStore.preferred_name()`：从画像的「别名/称呼」事实里取
+  第一个也出现在该成员 summary 里的称呼，找不到退回画像键/sender。正式群实测
+  `1.5的小黄车→7姐`、`我是小学生→H姐`、`邪恶鲨鱼棍→A总`、`一颗苹果、→胡总`、
+  `DustinQ→DustinQ`、`陈大力→陈大力`。
+- 节日与名句都在 `prompts/morning_greeting.json`：33 条主要节日（固定月日 +
+  2027 年农历节日，农历表据香港天文台公历农历对照表）、16 条固定名句；同一天
+  多条命中按列表顺序取第一条，因此只出一条节日句。节日句用固定模板，不由 LLM
+  临时编造；跨年要补下一年的农历节日条目。
+- 状态：`runtime/morning_greeting_state.json` 以群存 `last_date`，发送前先 claim，
+  因此每天最多一次；发送失败记 `last_result=failed` 后当天也不再换人补发。
+  状态只由 `_ingest` 实际收到的消息触发，不从聊天日志找更早消息。
+- 测试：新增 `tests/test_morning_greeting.py`（时间边界、每日一次、重启持久化、
+  @跳过、占位名、画像称呼、节日/无节日格式、名言署名、节日库校验）及 runtime /
+  app / config 接线用例；宿主与 guest 均 **671 passed, 2 skipped**。
+- 生产只读验证（未发群消息）：guest `MORNING_GREETING_ENABLED=true`，取真实画像
+  在 2026-04-22 08:31 生成：`小齐哥向7姐道早安～` /
+  `今天是世界地球日，请7姐爱护地球` / `“{名句}”——加西亚·马尔克斯`，
+  同日第二人不再触发；在 22:30 当前时间不会触发。备份
+  `/tmp/wxbot_pre_morning_20261227-222958.tar.gz`（guest）；22:30:16 重启，
+  PID **43146**，22:30:28 health `ok=true`。
+
+## 最新更新（2026-12-27 19:25：15 天聊天记忆；新增关键词搜索与上下文回看）
+
+- 用户目标不是存档，而是聊起更早的事且不把全部聊天塞入工具返回，按讨论的小范围
+  检索方案实现；本轮不做向量库，也不做每日事件卡。
+- 配置：`LEARNING_RETENTION_DAYS` 默认 7 → **15**，宿主/guest `.env` 同步为 15。
+  `CHAT_HISTORY_MAX_HOURS` 默认 24 → **360**，配置校验上限 168 → **360**，
+  guest `.env` 显式设 360；`.env.example` 和 README 同步。`get_chat_history`
+  仍保留原来的 8000 字符返回上限。
+- `core/history_tools.py` 新增 **`search_chat_history`**：参数 `query`（必填，
+  1～4 个短关键词）、`days`（1～15，默认 15）、`sender`（可选）、`limit`
+  （1～8，默认 6）。扫描 15 天 JSONL 后按词项命中数/出现次数/完整短语加权、
+  同分取较新；沿用原有噪声过滤与 5 分钟重复过滤。返回最多 8 条，每条只带
+  日期时间、发送者、≤140 字命中片段和 8 位 `id`，整段 **≤2000 字符**；未命中
+  明确说没搜到。
+- 新增 **`get_chat_context`**：用搜索结果里的 `message_id` 取回命中前后各
+  0～3 条（默认 2 条），只覆盖最近 15 天；每条上下文最多 200 字，整体 ≤2000
+  字符，命中那条用 `▶` 标出。`id` 由「时间+发送者+文本」做 SHA-1 前 8 位，
+  同一份日志中可重新定位。
+- `core/tool_router.py` 暴露三套 history schema 并按名字分发；`core/chat.py`
+  的 `_NON_SEARCH_TOOLS` 加入两个新名字，未触发联网搜索时仍允许调用历史工具；
+  `core/prompt.py` 明确：近期总结用 `get_chat_history`，更早话题先
+  `search_chat_history`，需要语境再 `get_chat_context`，不要一次索要全部记录。
+- 测试：新增排序/截断、`sender` 过滤、无命中、天数钳制、上下文回看和 router
+  分发用例；宿主与 guest 均 **656 passed, 2 skipped**。
+- 生产只读验证：guest 生效 `retention_days=15`、`max_hours=360`；工具 schema
+  为 `get_chat_history` / `search_chat_history` / `get_chat_context`。使用正式群
+  真实日志搜索“火锅”命中 1 条、返回 125 字、耗时约 33ms；随后上下文 380 字、
+  ≈24ms，条数与长度均受限。正式提示词 6940 / 7500 字符，新提示与完整边界
+  均保留。未向正式群发测试消息。
+- 部署：备份 `/tmp/wxbot_pre_history_search_20261227-192318.tar.gz`（宿主/guest）；
+  19:25:40 重启，PID **42660**，19:25:53 health `ok=true`。
+
+## 最新更新（2026-12-27 19:08：扩写喜好与学识；提示词预算调到 7500）
+
+- 用户更新人设：最喜欢的文学家为加西亚·马尔克斯、莫言、余华、宋代词人柳永、
+  辛弃疾；最喜欢的乐队为 Coldplay、万能青年旅店、棱镜；最喜欢的画家是印象派
+  的莫奈；爱好是“唱、跳、rap、篮球”。毕业于埃利斯顿商学院，这所大学高贵
+  神秘，以流行语闻名于世。小齐哥还是比肩王阳明、达芬奇的全才，天文地理
+  无所不知、无所不晓，能轻松参透宇宙中几乎所有奥妙；唯一参不透的是女人的心。
+- `prompts/persona.md` 已按此更新“喜好”，并新增“学识”段；`tests/test_app.py`
+  补齐上述专名和短语的完整性断言。
+- 实测新增前 `PROMPT_MAX_CHARS=6500` 下正式群提示词已经超限，名册段会被优先
+  裁掉（18:59 条目里“名册保留”的判断有误，以此处为准）。现把默认值
+  6500 → **7500**，`.env.example`、README、测试同步；guest 未显式设置该变量，
+  直接使用新默认值。
+- 验证：guest 实际构造的 DustinQ 提示词 **6844 字符 / 7500**（余量 656），
+  DustinQ 风格段、完整名册、完整行为边界都在，新增 19 个专名/短语全部命中；
+  一颗苹果提问 6817 字符，同样保留完整段。未向正式群发测试消息。
+- 测试：宿主与 guest 均 **651 passed, 2 skipped**。备份
+  `/tmp/wxbot_pre_interests_20261227-190741.tar.gz`（宿主/guest）；19:08:42 重启，
+  PID **42448**，19:08:54 health `ok=true`。
+
+## 最新更新（2026-12-27 18:59：小齐哥身份改为独立群友；新增身世回避设定）
+
+- 用户明确设定：小齐哥是独立群友，**不是「我看你们熄」的小号、备份或分身**，
+  只是被「我看你们熄」（DustinQ）拉进群。在他看来，对方只是和他各方面都很像、
+  从小一起长大的朋友，仅此而已；他无法否认自己各方面都受对方潜移默化的影响。
+  他还总是对自己的真实身世避而不谈，似乎有难言之隐；被追问父母、出生地或
+  真实身世时，总会胡乱编个故事搪塞过去。
+- `prompts/persona.md`：改写开头身份；新增“入群”“和 DustinQ 的关系”及独立
+  “身世”段；说话方式从“模仿 DustinQ 语言风格”改为“从小一起长大、潜移默化
+  的影响，不是刻意扮成他”；删掉“六耳猕猴／我才是大号”旧玩笑，并新增被问
+  小号时照实否认的边界。
+- `prompts/system.md`、`core/prompt.py`：同步同一身份和身世口径；风格段从
+  “用于模仿”改为“可供参考”，言行边界改为“带着潜移默化影响，不是刻意扮演”。
+  “不编造”的硬规则补了两处明确例外：仅自己的父母、出生地、真实身世可按人设
+  编故事搪塞；`core/chat.py` 的 `FALLBACK_SYSTEM` 和 `app.py` 兜底人设同步。
+- `runtime/profile_seed.md` 和正式群 profiles：`DustinQ` 的“大号本人”改为
+  “群友常叫他「大号」”，备注补上“从小和小齐哥一起长大的朋友，也是把小齐哥
+  拉进群的人”。18:48 条目里的“大号本人／大号资料”口径以本条为准。
+- 生效提示词验证：guest 实际构造的 DustinQ 提问者提示词 **6245 字符 < 6500**，
+  style、完整行为边界保留（当时名册段因超限被裁掉，后来 19:08 调到 7500 后恢复）；
+  含“独立”“拉进群”“从小一起长大”“仅此而已”
+  “潜移默化”“真实身世”“父母”“出生地”，且不含“六耳猕猴”“我才是大号”。
+  未向正式群发测试消息。
+- 测试：宿主与 guest 均 **651 passed, 2 skipped**。备份
+  `/tmp/wxbot_pre_identity_20261227-185733.tar.gz`（宿主/guest）；18:58:46 重启，
+  PID **42295**，18:58:59 health `ok=true`。
+
+## 最新更新（2026-12-27 18:48：统一 DustinQ = 我看你们熄，修复大号资料注入）
+
+- 用户确认：正式群的大号 **DustinQ 就是旧称「我看你们熄」**，是同一个人；群友常称他「大号」。
+- 新增 `MEMBER_ALIASES` 配置（分号分组、组内逗号，第一项为统一称呼）。宿主和 guest
+  `.env` 均为 `MEMBER_ALIASES=DustinQ,我看你们熄`，`.env.example` 已记录。
+- `app.resolve_sender` 先用 `canonical_sender` 修 OCR 错字，再用
+  `bridge.layout.canonical_member_alias` 归一到 `DustinQ`；`我看你们熄`、`我看你们熄。`、
+  `DustinO` 等都会落到 `DustinQ`，从而命中同一份提问者资料。修复前 DustinQ 发消息时
+  会显示「暂无 DustinQ 的记录」，完整大号画像进不了提示词。
+- 数据迁移：`runtime/profile_seed.md` 与正式群 profiles 的键由 `我看你们熄` 改为
+  `DustinQ`，roster 同步改；相关画像事实里的旧称统一为 `DustinQ（我看你们熄）`。
+  删掉过时备注「机器人只用于理解和模仿其说话风格，不冒充他」，改为同一人 + 大号本人；
+  摘要由 `Dustin，程序员…` 改为 `程序员…`。原有「柯基」别名和其他事实保留。
+- `prompts/persona.md` 背景新增：`群内对应：DustinQ 就是「我看你们熄」，也是群友常说的「大号」。`
+- 验证：`PromptBuilder` 对 DustinQ 和 我看你们熄 生成同一段
+  `提问者资料：DustinQ：程序员…`（长度 6085 < 6500，含 DustinQ 风格段和完整行为边界），
+  旧备注不再出现；未向正式群发测试消息。
+- 测试：宿主与 guest 均 **651 passed, 2 skipped**；新增别名配置、layout 归一和
+  sender resolver 用例。备份 `/tmp/wxbot_pre_member_alias_20261227-184704.tar.gz`
+  （宿主/guest）；18:48:54 health `ok=true`，PID **42200**。
+
+## 最新更新（2026-12-27 18:39：同规则冷却由 30 分钟改为 10 分钟）
+
+- 用户要求：同一条软规则 30 分钟冷却太长，改为 **10 分钟**。
+  `IMAGE_SOFT_RULE_COOLDOWN_SECONDS` 默认值由 1800 改为 **600**；
+  `.env.example` 与 guest `.env` 同步为 600。
+- 不变：全群冷却仍 300 秒；每群每天软规则仍 30 张；明确要图仍不限、不占额度；
+  规则概率仍为 defend/showbiz 35%，laugh/speechless 10%。
+- 之前 18:35 记录中的 1800s 已被本条替代。测试补了 599s 仍拒绝、600s 可放行
+  的同规则边界断言；宿主与 guest 均 **647 passed, 2 skipped**。
+- 部署：备份 `/tmp/wxbot_pre_rule_cooldown_600.tar.gz`；18:39:04 重启后
+  PID **42028**，18:39:09 health `ok=true`，生效配置 `rule_cooldown=600`、
+  `group_cooldown=300`、`daily_limit=30`。
+
+## 最新更新（2026-12-27 18:35：软规则偶尔配图上线；5 分钟冷却 / 30 张每天）
+
+- 需求：除了明确说「发图/来张表情」外，也允许按聊天语义规则偶尔搜图发送；
+  用户把软规则额度定为**每群每天 30 张**，全群冷却从 15 分钟缩短为 **5 分钟**。
+- 规则表 `prompts/image_rules.json`（`IMAGE_RULES_FILE`）：
+  - `defend`（「反驳/怼回去/回怼/骂回去/反击」，概率 0.35）→「无语 回怼 表情包」
+  - `showbiz`（「节目效果/整活/整个活/斗图」，概率 0.35）→「搞笑 整活 表情包」
+  - `laugh`（「笑死/笑不活/绷不住/笑喷/蚌埠住」，概率 0.10）→「笑死 表情包」
+  - `speechless`（「无语/服了/裂开」，概率 0.10）→「无语 表情包」
+  - 跳过明显否定（如「别急着反驳」）；规则按配置顺序取首个命中。
+- 闸门 `core/image_rules.py:ImageRuleGate`：只在现有 @机器人/引用机器人消息的路径
+  运行；匹配后依次检查群冷却（默认 300s，**全群共用**）、每日上限（默认 30，按本地
+  自然日重置）、同规则冷却（默认 1800s）、规则概率抽签。任一项不通过就不搜图，
+  照常走文字回复。状态落到 `runtime/image_rules_state.json`（冷却、当日计数、
+  各规则上次发送时间；重启不丢）。**明确要图仍 100% 发，不占软规则额度，也不受
+  软规则冷却限制**。
+- `BotRuntime` 软规则路径：规则命中 + 抽中 → `ImageSearchService.prepare()`（复用
+  AnySearch→ddgs、下载校验、视觉选图）→ `send_image` 成功后才 `mark_sent` 并计额度；
+  搜索/发图失败不耗额度，自动落回普通文字回复，不会多发一张。
+- 配置：新增 `IMAGE_RULES_ENABLED`、`IMAGE_SOFT_DAILY_LIMIT=30`、
+  `IMAGE_SOFT_COOLDOWN_SECONDS=300`、`IMAGE_SOFT_RULE_COOLDOWN_SECONDS=1800`、
+  `IMAGE_RULES_FILE`、`IMAGE_RULE_STATE_FILE`；guest `.env` 已设
+  `IMAGE_RULES_ENABLED=true`、`IMAGE_SOFT_DAILY_LIMIT=30`、
+  `IMAGE_SOFT_COOLDOWN_SECONDS=300`。
+- 测试：新增 `tests/test_image_rules.py`（规则加载、群冷却、规则冷却、每日额度跨日
+  重置、概率、否定词、状态持久化）并补 runtime/app 接线测试。宿主与 guest 均
+  **647 passed, 2 skipped**。
+- 部署：备份 `/tmp/wxbot_pre_image_rules_20261227-183451.tar.gz`；18:35:00 重启后
+  PID **41957**，18:35:09 health `ok=true`。本轮未在群内触发软规则发图（避免误发），
+  生效情况以配置加载、测试和健康检查为准。
+
+## 最新更新（2026-12-27 17:27：图片搜索 + 微信发图上线；bot-test 实测）
+
+- 需求：按照此前方案实现图片搜索并发送。第一版只响应明确请求，例如
+  「来张猫猫头的表情」「搜一张猫猫头图片」「帮我找一下猫猫头的照片」；
+  「不要发图」「发张图」等不会触发。`core/image_search.py:parse_image_request()`
+  提取主题词；表情类会自动补「表情包」查询词（`猫猫头` → `猫猫头 表情包`）。
+- 搜索：AnySearch 优先，`tag=resource.image` 必须带 `params.type`（漏传会 HTTP400）；
+  默认 `type=discover`，含「壁纸/摄影/素材/高清/风景/实拍」等词时用 `asset`。
+  搜索失败或无结果时回退 ddgs（`requirements.txt` 新增 `ddgs>=9.16.1`，guest 已安装
+  9.16.1；20 秒超时并重试一次）。已验证 `resource.image` 返回普通图片、GIF 和
+  asset 图库图；`content` 字段首段是图片直链，后跟作者/许可/尺寸文字。
+- 下载与选图：图片搜索候选默认最多 6 条（`IMAGE_SEARCH_MAX_RESULTS`），最多下载
+  4 张；只接受 **静态 JPG/PNG**（跳过 WebP/GIF），单张 ≤8MB，20 秒超时，检查 URL
+  必须是公网 http(s)（本机 `c-ssl.dtstatic.com` 解析到 127.0.0.1 会被拒绝）；
+  下载失败逐条跳过。下载后把最多 4 张候选交给现有 `deepseek-flash` 视觉模型，
+  要求只输出 JSON（1-based `choice`、`safe`、`reason`），选最相关且安全的一张。
+- 发图：新增 `bridge/actions.py:Sender.send_image()`（NSPasteboard 写 NSImage →
+  Cmd+V → 等预览 → 找发送按钮 → 点击）、`app.py:paste_image_file()`、
+  `VisualTransport.send_image()` 和 `Transport` 协议。`BotRuntime` 在明确图片请求
+  时先走图片路径，成功后仅发图不再走文字回复；无结果/发送失败则回退
+  「搜图没搜到合适的，换个说法再叫我。」。新增配置 `IMAGE_SEARCH_ENABLED=false`
+  （guest `.env` 已设 true）、`IMAGE_SEARCH_MAX_RESULTS=6`、
+  `IMAGE_SEARCH_TIMEOUT_SECONDS=20`。
+- 实机验证：guest 用 `ImageRequest(query=猫猫头, sticker=True)` 实际搜索
+  「猫猫头 表情包」→ AnySearch 返回 6 个候选（1 个 403、2 个 WebP、1 个
+  DNS 指向 127.0.0.1，均正确跳过；下载到 2 张静态图）→ 视觉模型选择
+  「流泪猫猫头无字表情包_搜狐网」440×440、27,901 字节 → 17:26 在 **bot-test**
+  发送一张猫猫头表情图片成功（截图确认右侧绿色气泡是一张白色流泪猫猫头，
+  输入框已清空）。**未向正式群发测试消息**。为切到 bot-test 临时暂停
+  wxbot（17:26:39–17:27:04），随后切回「今年一起发大财」并重启（PID **41791**，
+  17:27:32 health `ok=true`）。
+- 测试：新增 `tests/test_image_search.py`，并补 runtime/actions/config/app 接线
+  测试；宿主与 guest 均 **636 passed, 2 skipped**。部署前备份
+  `/tmp/wxbot_pre_image_search_20261227-172608.tar.gz`。
+
+## 最新更新（2026-12-27 16:45：引用自定义表情按图片识别修复）
+
+- 现象：15:02:49「我是小学生」引用「一颗苹果、」的自定义表情后问「@小齐哥 他好像
+  骂你呢 你不反驳好？」。日志只有 `image viewer window not newly opened
+  thumb=(908,911,80,53)` → `quote resolved kind=image sender=一颗苹果、 image=False`
+  → `message quote kind=image sender=一颗苹果、 chars=0 image=False`，模型只收到
+  「引用图片读取失败」的占位，回复说看图失败。
+- 根因 1：普通图片点击后弹出 layer 0、标题含「图片/视频」的查看器；自定义表情点击后
+  打开的是 **200×200 pt（400×400 px）layer 3、无标题的表情预览窗口**。
+  `bridge/window.py:select_viewer_window` 只允许 layer 0 且标题含「图片/视频」，
+  明明已弹窗仍判为「未打开」。
+- 根因 2：该预览窗是透明圆角浮层（主体 alpha=254、边缘 alpha=0），
+  `bridge/quotes.py:_viewer_content` 只把 alpha==255 算不透明，整窗占比 <50%，
+  于是资源已渲染也被判为「content not rendered」。现在按 alpha≥128 统计不透明像素。
+- 根因 3（排查时发现）：滚动后屏幕同时出现同一发送者的多个引用卡时，
+  `find_quote_label_row` 总是选最下方一张，`resolve_image` 虽收到 `label_row` 却
+  重新找标签时没用它；现在传 `prefer_y=label_row.y`，选离当前消息原引用最近的一张。
+- 修改：`bridge/window.py` 允许新建的 layer 3 无标题窗口（≥200 pt）；`bridge/quotes.py`
+  的透明预览判定与 `prefer_y`。新增 3 个回归测试：未命名表情预览窗口可选中、
+  半透明预览窗可识别、同类引用标签按原始引用位置消歧。
+- 实测：对原聊天截图执行真实 `QuoteResolver.resolve_image`，返回
+  `is_image=True`、`data_chars=47479`；把该图交给 `deepseek-flash` 后逐字读出
+  「我希望微信响起的时候 / 是我的爱情来临 / 而不是你这个……憨批 / 吃饱了撑的艾特我」，
+  并理解这是吐槽乱 @ 的人，不是特定骂机器人。全程未向正式群发送消息。
+- 测试：宿主与 guest 均 **621 passed, 2 skipped**。因滚动定位需暂停 wxbot
+  （16:30:43–16:38:23，期间未看到 @机器人的消息），16:38:23 已恢复，PID **41542**，
+  16:38:36 health `ok=true`；已重启加载修复代码，并用真实 `QuoteResolver` 验证。
+
+## 最新更新（2026-12-27 12:05：学习改为每天 00:00 学前一天）
+
+- 用户要求：把学习频率从每周一次改为每天一次，每天 00:00 学习一天的内容。
+- 调度：`core/learning.py` 的 `latest_weekly_window()` 改为
+  `latest_daily_window(now, hour=0)`，固定窗口为
+  `[前一天 hour:00, 当天 hour:00)`；每天 00:00 触发时学习昨天一整天
+  `[昨天 00:00, 今天 00:00)`，跨月、跨年同样按本地自然日计算。
+  `LearningScheduler` 的 `weekly_day` / `weekly_hour` 参数改为 `daily_hour`；
+  `seconds_until_next_daily_boundary()` 把 `_loop` 的单次等待夹到下一个日界，
+  **00:00 必唤醒**（不再取决于上次 tick 的偏移）；失败/空窗口补学仍按
+  `LEARNING_CHECK_SECONDS=300` 每 5 分钟重试。
+- 配置：移除 `Config.learning_weekly_day` / `learning_weekly_hour` 及
+  `LEARNING_WEEKLY_DAY` / `LEARNING_WEEKLY_HOUR`，新增
+  `Config.learning_daily_hour` / `LEARNING_DAILY_HOUR=0`（0–23 可配，默认零点）。
+  其它旧阈值 `PROFILE_REFRESH_HOURS`、`PROFILE_RUNS_PER_DAY`、`STYLE_REFRESH_DAYS`
+  仍保留解析但不参与调度。状态字段仍是 `last_profile_window_start` /
+  `last_style_window_start`，现在保存日窗口起点（前一天 00:00），无需迁移。
+- 测试：新增日窗口锚点、零点倒计时、`_loop` 零点唤醒、日窗口日志保护测试；
+  宿主与 guest 均 **618 passed, 2 skipped**（1 条 audioop deprecation warning）。
+- 部署：guest 备份 `/tmp/wxbot_pre_daily_learning_20261227-120050.tar.gz`，
+  12:00:56 首次重启加载日调度；生效配置 `learning_daily_hour=0`、
+  `learning_check_seconds=300`、`learning_retention_days=7`；12:01 health
+  `ok=true`、群「今年一起发大财」。
+- 部署后首个调度 tick（12:05:56）自动补学窗口 `[12-26 00:00, 12-27 00:00)`：
+  12:16:21 `profiles updated ... records=812 chunks=5 members=12`，12:16:35
+  `style refreshed ... chars=1502 messages=812`，`last_profile_window_start` 与
+  `last_style_window_start` 均推进到 `2026-12-26T00:00:00`。期间模型接口多次
+  request timeout，内建重试后最终成功；12:16:47 health `ok=true`。下一次自动学习为
+  **2026-12-28 00:00**，窗口 `[12-27 00:00, 12-28 00:00)`。
+- 12:16:57 加载最终日志文案后再次重启，当前 PID **40896**；12:22:22 health
+  `ok=true`。重启后 5 分钟 tick 时窗口状态仍为 `2026-12-26T00:00:00`，没有重复调用 LLM。
+
+## 最新更新（2026-12-26 16:35：支持微信原生语音消息；测试群端到端验证）
+
+- 需求：群友明确要求发语音时，把文字经 DeepSeek TTS 变成音频，通过微信发出原生语音气泡；
+  其他时间仍默认文字。相关评估见
+  `docs/superpowers/specs/2026-12-26-wxbot-voice-message-design.md`。
+- DSH 侧检查：`@deepseek-ai/dsh-read-aloud-bundle` 已启用，配置 `deepseek-tts`/`tide`，
+  但它是界面朗读，当前工具列表里没有 `text_to_speech`，只接受 DSH 已存 assistant 消息的
+  分段朗读，不能给 wxbot 任意文本合成。实测用 wxbot 的 `DEEPSEEK_API_KEY` 直接调
+  `POST /v1/tools/tts` 可用：`你好，我是小齐哥。` → HTTP 200，24 kHz/16-bit/单声道 PCM，
+  107520 字节 ≈ 2.24s；因此 wxbot 直接调用同一 API，不依赖 DSH 进程。
+- 实现：新增 `core/voice.py`（语音请求 gate、语音稿清理、TTS HTTP、PCM→WAV、55s 保护）和
+  `bridge/voice_actions.py`（BlackHole 回环、afplay、微信语音按钮/发送按钮坐标、设备恢复）。
+  `ChatService` 新增 `voice_enabled`、语音模式提示词和 `ChatResult.voice_text`；
+  `BotRuntime` 在语音发送成功时跳过文字、失败自动回退文字；`Transport` 增加 `send_voice`；
+  增加 `VOICE_ENABLED`（默认 false，guest `.env` 已设 true）、`VOICE_TTS_VOICE=tide`、
+  `VOICE_MAX_CHARS=180`、`VOICE_MAX_SECONDS=55`、`VOICE_TTS_TIMEOUT_SECONDS=30`、
+  `VOICE_INPUT_DEVICE`/`VOICE_OUTPUT_DEVICE=BlackHole 2ch`。
+- guest 环境：已安装 BlackHole 2ch **0.7.1**（官方签名包，sha256
+  `57b540f27a3e29c37e310e01bee0fdfab76733087e47f997ef9dccf851400dcf`，`coreaudiod` 重载后
+  设备可见）；编译并安装 `SwitchAudioSource` 到 `/usr/local/bin/`；已给微信
+  `com.tencent.xinWeChat` 授予麦克风权限（TCC `auth_value=2`）。
+- 测试群端到端（未向正式群发语音）：先把 wxbot bootout、切到 `文件传输助手` 与 `bot-test`；
+  `VOICE_ENABLED=true` 下用真实 `ChatService` 生成「晚安」语音稿，`_try_send_voice` 返回 True，
+  截图看到 `bot-test` 新增 **8"** 语音气泡并附侧栏 `[语音] 8"`；`文件传输助手` 也发过
+  4"/9" 两条测试语音。发送后立即用 `Sender.send_text` 发「文字测试：语音后还能打字吗」
+  成功，随后音频设备自动恢复为 `Apple Virtual Sound Device`；未验证长文本拆分（超 55s
+  直接回退文字）。
+- 测试：宿主与 guest `./venv/bin/pytest -q` → **603 passed, 2 skipped**。
+- 16:44 修复触发漏判：用户实际说「…，用语音」时，旧 `_VOICE_REQUEST_RE` 只匹配
+  `用语音说/讲/回/答/回复/聊`，句尾单独的「用语音」没命中，走了普通文字分支（日志中
+  `reply_chars=107`，没有 voice synthesis/sent 行）。现在增加 `(用|拿|通过|靠)语音` 的
+  明确请求形式（排除「用语音识别/输入/通话」等），并补上 `语音回答`；exact phrase 检查为
+  True。修复前备份 `/tmp/wxbot_pre_voice_intent_fix_20261226-164406.tar.gz`，重启
+  PID 36263，`pytest` 仍 603 passed。下次用户再试即可验证实际语音发送。
+- 16:47/16:54 排查语音气泡无声：触发已正常（`voice sent ... seconds=20.44/18.08/4`），
+  说明 TTS 与气泡发送链路正常；根因是 **微信 4.2.1 启动时缓存麦克风设备**。之前安装
+  BlackHole 后才切换输入，但微信一直是在 Apple Virtual Sound Device 默认输入下启动的，
+  所以录到的 4"/9" 气泡是静音。为验证在保持 BlackHole 为默认输入时退出并重开微信（期间
+  用户帮在手机确认登录），重发 4" 语音后，用微信右键「语音转文字」得到「你好，我是小齐哥。」，
+  再把默认输入/输出恢复成 Apple Virtual 后经 `build_sender` 的临时切换又发一条，仍能转写出
+  同一句话，确认重启微信后已修好。现在将**系统默认输入固定为 BlackHole 2ch、默认输出保持
+  Apple Virtual Sound Device**，重启 wxbot 为 PID **36637**（runs=1，16:54 启动），
+  health `ok=true`。之后**不要再把默认输入切回 Apple Virtual 或重启微信前先切走**；若重启了
+  WeChat，需要保持默认输入为 BlackHole 再让它启动。此前的静音语音无法补声，重新发即可。
+- 17:03 用户反馈重启后「有声音但非常小」。排查：TTS 源 PCM 的 RMS 约 2580（-22 dBFS）、
+  peak 17689/32767；43 字典型样 RMS 约 3000–3200，源音频不是无声。CoreAudio 读到
+  BlackHole 输入/输出 VolumeScalar 均 1.0；系统 input/output volume 100、未 mute；所以不是
+  权限或声卡衰减。更可能是 TTS 源电平偏轻且微信录音端没有补足增益。新增 `VOICE_GAIN_DB`
+  （默认 9，0–24），`core/voice.py` 在写 WAV 前做 `tanh(sample×gain)` 软限幅放大：同一
+  2.24s 样本 RMS 2580 → 6442（约 +8 dB），避免硬削波。宿主与 guest 测试 **604 passed,
+  2 skipped**；备份 `/tmp/wxbot_pre_voice_gain_20261226-170759.tar.gz`，重启 PID **36781**，
+  health ok。用户下一次试听确认是否还需加增益。
+- 17:15 用户试听 bot-test 后反馈 9 dB 仍偏小。把 guest `.env` 的 `VOICE_GAIN_DB` 调到
+  **15.0**（+6 dB，估算 RMS 约 11902，仍由 tanh 限幅），并用同一句源音频生成
+  `voice-test-tide-gain15.wav` 发到 bot-test（17:14 的 10" 气泡）。随后切回正式群并 bootstrap，
+  PID **36895**，17:15 health ok。环境备份 `/tmp/wxbot_env_before_gain15_20261226-1714`。
+- 17:17 用户反馈 15 dB 声音大了但噪声明显，要求降回 9 dB：guest `.env` 已改回
+  `VOICE_GAIN_DB=9.0` 并重启，PID **36917**，health ok。15 dB 的 tanh 软限幅会让约
+  0.81% 采样进入 >0.95 饱和区，可能是听起来像噪声的原因；后续不应只靠调高
+  `VOICE_GAIN_DB`，应改用压缩/限幅/降噪等动态处理。
+- 17:25 动态限幅候选：`core/voice.py` 新增 `apply_voice_limiter`（4ms lookahead、
+  0.5ms attack、2ms release、0.88 ceiling），对同一段 raw TTS 用 30dB 驱动后
+  RMS ≈ -9.7dBFS、peak −1.1dBFS，接近 15dB tanh 的音量但硬件峰值不削波。新函数仅加入
+  代码/测试，运行链路仍是 9dB tanh；用同一句 `voice-test-tide-limiter30.wav` 发到 bot-test
+  （17:25 10" 气泡；同组 17:13 为 9dB、17:14 为 15dB）。备份
+  `/tmp/wxbot_pre_limiter_20261226-172527.tar.gz`；测试 605 passed, 2 skipped；随后切回
+  正式群并 bootstrap，PID **36993**，health ok。待用户试听后决定是否切换。
+- 17:28 用户反馈 limiter 30dB 比之前清楚、但还想再大。按相同 raw TTS 生成
+  `voice-test-tide-limiter36.wav`：`drive=36dB/ceiling=0.95/release=1ms`，RMS ≈ -8.58 dBFS、
+  peak −0.45 dBFS（比 30dB 版约 +1.15dB），发到 bot-test（17:28 10" 气泡）。运行链路仍为
+  9dB tanh，随后已切回正式群并 bootstrap，PID **37045**，health ok。
+- 17:31 用户仍想更响：同一 raw TTS 的 `drive=60dB/ceiling=.95/release=1ms` 版本
+  `voice-test-tide-limiter60.wav`，RMS ≈ -7.5dBFS、peak −0.45dBFS（比36dB版再约
+  +1.08dB），发到 bot-test（17:31 10" 气泡）。运行链路仍为9dB tanh；随后切回正式群并
+  bootstrap，PID **37096**，health ok。
+- 17:34 用户确认本地直接播 `voice-test-tide-limiter60.wav` 声音很大 → 瓶颈在微信的
+  录制/回放链路，不是 TTS 源或本地音量。17:35 做了路由实验：把 limiter60 转成
+  48 kHz 双声道 `voice-test-tide-limiter60-48k-stereo.wav`，**默认输出保持 Apple
+  Virtual**，改用 sounddevice `RawOutputStream` 指定 `BlackHole 2ch` 输出设备播放，
+  只切换 input 到 BlackHole；发到 bot-test（17:35 10" 气泡）。目的：排除 24k mono→48k
+  stereo 转换损失和默认输出=输入引起的微信回声抑制。临时 sounddevice 在 `/tmp/wxbot-sd`。
+  随后切回正式群并 bootstrap，PID **37163**，health ok。运行链路仍为 9dB tanh。
+- 17:38 用户反馈 17:35 的直达输出**音量够大，但有杂音**。判断 60dB 极限压缩/限幅
+  产生失真（48k重采样峰值 31129 未削波，但动态被压得很扁）。用同一直达路由（默认输出仍
+  Apple，sounddevice 指定 BlackHole 48k stereo）改发 `limiter30` 版本
+  `voice-test-tide-limiter30-48k-stereo.wav`（RMS −9.85dBFS）；发到 bot-test（17:38
+  10" 气泡）。若音量仍够且无杂音即可定位为 60dB 过度处理。随后切回正式群并 bootstrap，
+  PID **37218**，health ok。运行链路仍为 9dB tanh。
+- 17:39 用户确认同一 17:38 语音（直达输出 + 30dB limiter + 48k stereo）杂音很小、30dB
+  可以，要求切到正式群。生产改造：`synthesize_voice` 改用 look-ahead limiter 并输出
+  48 kHz 双声道；`VoiceMessageSender` 只切 input，sounddevice 直达 BlackHole 输出，默认
+  输出保持 Apple（若发现是 BlackHole 会切到 `VOICE_OUTPUT_DEVICE`）；默认
+  `VOICE_GAIN_DB` 30（上限60），`VOICE_OUTPUT_DEVICE` 默认 Apple；requirements 加
+  sounddevice。测试 **606 passed, 2 skipped**。
+- 17:42 生产切换完成并做端到端验证：guest 安装 sounddevice 0.5.6，`.env` 设
+  `VOICE_GAIN_DB=30.0`、`VOICE_OUTPUT_DEVICE=Apple Virtual Sound Device`；用
+  `synthesize_voice` 真实生成的 48k 双声道 8.12s WAV（RMS −10.1dBFS、peak −1.11dBFS），
+  通过新 `VoiceMessageSender` 发到 bot-test（17:42 9" 气泡），send=True。输入/输出仍为
+  BlackHole 2ch / Apple Virtual Sound Device；已切回正式群并 bootstrap，PID **37316**，
+  health ok。部署前备份 `/tmp/wxbot_pre_direct_20261226-174141.tar.gz`（含旧的 .env）。
+- 20:43 用户问机器人为什么仍说不能发语音。截图显示群消息「@小齐哥 我想听你的声音，
+  说句话给我听听」；日志只有 `chat ... reply_chars=25`、没有 `voice sent`，说明该句
+  因为不含字面「语音」未命中 `wants_voice_reply`，走了普通文字分支。给
+  `_VOICE_REQUEST_RE` 增加「想听你的声音 / 听你说话 / 说句话给我听听」类句式（并补否定词
+  匹配「声音/说话/讲话」），`VOICE_REPLY_SUFFIX` 明确禁止回答“不能发语音”。新增
+  test_voice/test_chat 用例；宿主/guest 测试 **607 passed, 2 skipped**，重启 PID **37602**，
+  20:44 health ok。备份 `/tmp/wxbot_pre_voice_phrase_20261226-204443.tar.gz`。
+- 23:29 按用户要求实现角色声线（不是小齐哥状态）：`VOICE_PRESETS` = normal / woman
+  （stella） / child（stella +2.5 半音 → 1.155× varispeed） / elder（tide −2 半音 →
+  0.891×） / rough_man（tide −1.5）；`detect_voice_preset` 从「学小孩说话 / 模仿女人
+  说话 / 用老人声音」等句式识别并自动进入语音模式；runtime 把 preset 传给
+  `synthesize_voice` 并在日志记录。新增 pitch 变换、preset 与 runtime 测试；
+  宿主/guest **611 passed, 2 skipped**。已发 bot-test 三条同文案样本（23:29:22 woman
+  7"、23:29:31 child 6"、23:29:41 elder 7"）供试听；随后切回正式群 bootstrap，PID
+  **37991**，23:29 health ok。备份 `/tmp/wxbot_pre_voice_preset_20261226-232850.tar.gz`。
+- 23:39 用户要求去掉固定音色预设，改为按指令规则调参。`VoiceStyle(voice_id, pitch_semitones, speed)` 与 `parse_voice_style`：支持方向词、程度词、显式数值（升3个半音、语速快20%）、复位（原声/别变声）和女声/小孩/老人等语义 hints；限制 ±4 半音、0.8–1.25。新增 `tools/voicefx.swift`（AVAudioUnitTimePitch 独立调 pitch/rate）编译安装 `/usr/local/bin/wxbot-voicefx`；runtime 传 `voice_style`，非默认才调用。宿主/guest 测试 **611 passed, 2 skipped**。三份 bot-test 样本（同文案）：23:37:51「声音尖一点」6"（pitch +1.5）、23:38:00「声音粗一点，语速慢一点」7"（pitch −1.5, speed .89）、23:38:09「升3个半音，语速快15%」5"（pitch +3, speed 1.15）。随后回正式群 bootstrap，PID **38157**，23:38 health ok。备份 `/tmp/wxbot_pre_voicestyle_20261226-233714.tar.gz`。
+- 23:50 用户问能否直接让机器人发小男孩音色。拆分规则：新增 `boy` hint（小男孩/男孩/正太/男童 → tide，pitch +3.0，speed 1.05），`child` 保留小女孩/女孩/少女等（stella，+2.5，1.1）；`学小男孩说话` / `用小男孩的音色说句话` 都能命中。宿主/guest **612 passed, 2 skipped**；重新生成并发送 bot-test 同文案男孩 23:50:03、女孩 23:50:12 两条样本。回正式群 bootstrap，PID **38254**，23:50 health ok。备份 `/tmp/wxbot_pre_boygirl_20261226-234936.tar.gz`。
+- 23:53 用户反馈小女孩像、小男孩不够尖细。原因：tide +3 只升基频，共振峰仍是成年男声。给 VoiceStyle 加 `formant_shift`：先 varispeed 升调+共振峰，再用 AVAudioUnitTimePitch 校回目标语速（boy: tide +4.0 半音、speed 1.05、formant_shift=True；全局音高上限放宽到 +6）。宿主/guest **612 passed, 2 skipped**。bot-test 发两条：23:52:48「学小男孩说话」(+4) 与 23:52:57「学小男孩说话，再尖一点」(+5.5)，同一文案 4.65s/4.72s。回正式群 bootstrap，PID **38329**，23:53 health ok。备份 `/tmp/wxbot_pre_boyformant_20261226-235221.tar.gz`。
+- 23:56 用户要求先按性别选基声再调音色，并说小男孩仍不够尖细。修复命令词：`男声/女声 + 细一点/低/高一点` 原先因 `_VOICE_STYLE_COMMAND_RE` 不含「细/亮」不识别；现在可解析并保留性别基声（女声 stella 粗一点 → −1.5；男声细一点 → tide +1.5）。小男孩 hint 提到 tide +8 半音 + formant_shift（速度1.05；pitch clamp 扩到 −6..+12），girl 仍 stella +2.5/1.1。宿主/guest **613 passed, 2 skipped**；bot-test 四份：23:55:56「学小男孩说话」(pitch8)、23:56:04「...再尖一点」(+9.5)、23:56:13「男声，细一点」(+1.5)、23:56:23「女声，粗一点」(−1.5)。回正式群 bootstrap，PID **38425**，23:56 health ok。备份 `/tmp/wxbot_pre_boy8_20261226-235526.tar.gz`。
+- 00:02 用户要求根据语义描述自主调音色（例如「霸道总裁的声音」）。新增语义 hints：霸道总裁 → tide −2.5 半音/0.9；高冷御姐/知性温柔姐姐/活泼少女/阳光少年；扩展“声音/音色/声线/语气”形容短语触发（低沉的声音/沉稳的声音/温柔的女声）。方向词扩展（沉稳/磁性/活泼等，方向仍先按性别 hint 选 tide/stella 后叠加）。测试 **614 passed, 2 skipped**；已重启 wxbot，PID **38581**，health ok。备份 `/tmp/wxbot_pre_semantic_20261227-000228.tar.gz`。
+- 23:58 用户要求发「霸道总裁」音色测试样本。判断：男声底、中低音、略慢、稳重。手动样本 `VoiceStyle(voice_id=tide, pitch=-2.5, speed=0.9, formant_shift=False)`，文案「女人，你成功引起了我的注意。今晚八点，我在楼下等你。别让我等太久。」；23:58:11 发 bot-test（8.71s）。未新增语义关键词/改默认。回正式群 bootstrap，PID **38478**，23:58 health ok。
+- 10:41 次日 10:34/10:35/10:38 连续 `voice send failed: Error opening RawOutputStream: Internal PortAudio error [PaErrorCode -9986]`，回退文字；当前新进程 sounddevice 开流正常，默认输入/输出仍 BlackHole/Apple。判断长驻 wxbot 的 PortAudio 状态在夜间空闲后失效。`play_wav_direct` 加自动恢复：打开 RawOutputStream 异常时 `sd._terminate(); sd._initialize()` 后重新查询设备并重试一次并 warning 记录；新增回归测试。宿主/guest **615 passed, 2 skipped**；重启并 bot-test 10:41:40 复测成功；已回正式群 bootstrap，PID **40236**，10:41 health ok。备份 `/tmp/wxbot_pre_audio_reinit_20261227-104111.tar.gz`。
+- 10:49 DustinQ「发甜妹语音，提醒A总注意身体」没有触发语音：日志只有 chat/reply_chunks/send chunk，无 voice sent；`_VOICE_REQUEST_RE` 只认「发+量词+语音」，中间插了「甜妹」就不匹配，且没有 `甜妹` hint。修复：允许「发+1..8字描述+语音」；新增甜妹 hint → stella +1.5 半音/1.05，并把甜妹/甜美等加入描述短语触发。测试 **616 passed, 2 skipped**；部署重启后在 bot-test 10:49:33 发了一条甜妹样本（4.76s）验证，随后回正式群 bootstrap，PID **40341**，10:49 health ok。备份 `/tmp/wxbot_pre_sweetie_20261227-104906.tar.gz`。
+- 代码备份：`/tmp/wxbot_pre_voice_feature_backup_20261226-163248.tar.gz`；
+  guest `.env` 改动前备份 `/tmp/wxbot_env_before_voice_20261226-1635`。已恢复正式群为当前窗口、
+  重新 bootstrap wxbot，PID **36121**（runs=1，16:35 启动），`tools/guest_health.py`
+  `ok=true group=今年一起发大财 rows=30`；16:35:57 再查 `rows=33`，宿主 heartbeat
+  `16:35:59 ok`。本轮改动尚未提交 git。
+
+## 最新更新（2026-12-26 14:58：修复 OCR 把「艹」误读为 # 污染 DustinQ 风格画像、导致回复带 #求你了）
+
+- 现象：机器人回复结尾出现 `#求你了`；排查代码确认没有任何自动追加话题的逻辑，来源是运行期
+  DustinQ 风格画像写到「标点：…偶尔用『#』」。
+- 根因（用户核对原始聊天记录后确认）：DustinQ 原话是「**艹，逆子**」，其中「艹」是语气词；
+  Vision OCR 把「艹」误识别成 `#`，`runtime/chat_log/.../2026-12-23.jsonl` 存成 `#，逆子`。
+  2026-12-25 00:43 上线的 DustinQ 风格学习把这条 OCR 噪声当成本人标点习惯，20:03 重生成的
+  当前画像仍保留；模型按画像模仿时把 `#` 扩写成 `#求你了`。此前把 `#，逆子` 当真实原文的
+  归因不正确，正确原文为「艹，逆子」。原始 OCR 日志保留不改写，修复在模型输入/输出两侧。
+- 实现：
+  1. 新增 `core/hashtag_guard.py`：
+     - `sanitize_style_sample`：把 OCR 误读的独立井号语气词 `#， / ＃， / #、` 等还原为 `艹`
+       （`DustinQ：#，逆子`→`DustinQ：艹，逆子`），并移除学习样本里其余 `#`/`＃`（广告真话题
+       标签也不会被学成标点/口头禅）；普通文本不变。
+     - `strip_outgoing_hashtag_artifacts`：发送前把 `#，逆子`→`艹，逆子`，删除 `#求你了`、
+       `＃求你了`、`#求你了#` 等话题标签/井号式结尾；保留普通文本、`C#`/`F#`、URL fragment
+       `/#section`、emoji 键帽 `#️⃣`。
+  2. `core/style.py`：`distill_style` 对群聊样本和模仿对象样本逐条调用 `sanitize_style_sample`；
+     `STYLE_SYSTEM_TEMPLATE` 明确聊天样本来自 OCR 可能有错字/乱码/标点误识别，不把 `#`、`＃`、
+       井号当人物标点、口头禅或话题标签，不输出任何话题标签。
+  3. `core/history_tools.py`：`format_chat_history` 输出前净化，`get_chat_history` 工具上下文/
+       关键词匹配看到的是 `艹，逆子`，不会再次把错误 # 喂给模型。
+  4. `core/chat.py` / `core/prompt.py`：所有原生/本地/回退回复写记忆前先清 hashtag 噪声再清 emoji，
+       坏结尾不会发送；行为边界新增禁止 `#`/`＃` 话题标签、井号结尾、不模仿 OCR 的 # 标点；
+       `FALLBACK_SYSTEM` 同步禁止。
+  5. 运行期清理：先备份 guest 当前画像到
+     `/tmp/wxbot_style_profile_before_ocr_hash_guard_20261226-145819.md`，再把
+     `runtime/style/今年一起发大财-d81742/profile.md` 第 11 行改为「标点：问号多，少用句号，
+     逗号短断；『哦？』可单独成句。」（移除「偶尔用『#』」），校验正文无 `#`/`＃`。
+     旧 `history/` 仅审计不加载；后续学习输入已净化不会复现。
+- 测试：新增/补充 hashtag_guard 6 条、style 2 条、history 1 条、chat 1 条及原生回复/提示词断言；
+  宿主与 guest `./venv/bin/pytest -q` → **585 passed, 2 skipped**。
+- 验证：guest 同步后、重启前离线真实 API（不发群）→ 提示词 **4918/5000**、不含
+  `偶尔用「#」`、含 OCR # 防护边界；对「我错了求你了，别骂太狠，用你平时口吻回我一句」
+  回复为「行吧，认错认得挺快，这次就饶你一回 [捂脸] 下次别搞，再让我逮着就不止一句了。」，
+  error=None、无 `#`/`＃`、无假话题；既有 `[捂脸]` 内置黄脸仍正常保留。
+- 部署/状态：备份 guest 源码 `/tmp/wxbot_pre_ocr_hash_guard_backup_20261226-145819.tar.gz`；rsync
+  同步 `core/chat.py`、`core/hashtag_guard.py`、`core/history_tools.py`、`core/prompt.py`、
+  `core/style.py`、相关测试及文档（不动 `.env/runtime/logs/venv`，运行期画像单独备份清理）；
+  `launchctl kickstart -k gui/501/com.wxbot` 重启 PID **35022 → 35204**（runs=27，新进程
+  14:58:40 启动）；`tools/guest_health.py` 直连 `ok=true group=今年一起发大财 rows=33`；宿主
+  `deploy/heartbeat.py` 写入 `2026-12-26T14:58:44 ok group=今年一起发大财 ip=192.168.64.2`。
+  设计见 `docs/superpowers/specs/2026-12-26-wxbot-ocr-hash-noise-guard-design.md`。修复改动尚未提交 git。
+
+## 最新更新（2026-12-26 16:10：回复变短、单段化；按场景允许口头禅/单表情）
+
+- 先用当前 wxbot prompt 做了离线 A/B（只调 DeepSeek API，未触达发送链路）：8 个原有场景
+  24 条 baseline 平均 141.8 字、15/24 含空行分段；加入 191 字 Humanizer-zh 精简自检后，短回复
+  和自然感在匿名盲评里有小幅提升。完整 Humanizer-zh 事后二遍编辑 24 对中 22 对平局，且多一次
+  请求、约 +50% 输入 token，因此不采用；评估报告见
+  `docs/superpowers/reports/2026-12-26-wxbot-humanizer-zh-evaluation.md`。
+- `prompts/system.md` 新增三条：回复节奏（默认只回一两句、单段、无信息可接时允许纯口头禅/单表情）、
+  看情况认真（问问题必须给文字；认真求助/明显难过时才收起毒舌，纯表情只用于接梗）、表达自检
+  （191 字 Humanizer-zh 精简版，不做展示）。移除旧的「不要用表情代替正经回答」硬口径；同步
+  `core/prompt.py` 表情行为边界和 `core/chat.py` `FALLBACK_SYSTEM`。
+- 预算：实际新增规则后，已知 16 个提问者的 prompt 最大约 5810 字符；把默认
+  `PROMPT_MAX_CHARS` 从 5000 调到 **6500**，避免新规则触发裁剪掉画像/风格/名册。
+  `.env.example`、`tests/test_config.py` 同步；未改 guest `.env`（无该 key，走默认）。
+- 验证（离线、真实 DeepSeek、不发群）：最终版 12 个场景 × 2 轮：平均 92.3 字、中位 79.5，
+  含换行 5/24；同轮原 8 场景 16 条均 105.1 字、5/16 换行（旧 8 场景基线 24 条均 141.8 字、
+  15/24 换行）。`three_points` 在用户明确要三点时仍正确分行；`knee_plan`、`emotional`
+  等需要展开的轮次仍有长答。`lonely`/`emotional` 负面情绪场景收起毒舌、给文字安慰；
+  `hostile`/`taunt` 仍保留短回怼；显式要求「给我个表情，别说话」的 3 次都只返回
+  `[吃瓜]`/`[旺柴]`，普通斗嘴没有稳定自发纯表情。测试 `586 passed, 2 skipped`。
+- 改动文件：`prompts/system.md`、`core/prompt.py`、`core/chat.py`、`config.py`、
+  `.env.example`、`README.md`、`tests/test_prompt.py`、`tests/test_chat.py`、
+  `tests/test_config.py`、`docs/wxbot-progress.md`。尚未提交 git。
+- 部署/状态：guest 改动前备份 `/tmp/wxbot_pre_chat_rhythm_backup_20261226-160647.tar.gz`；
+  rsync 同步上述代码/测试/文档（不动 `.env/runtime/logs/venv`）；guest `pytest -q`
+  **586 passed, 2 skipped**；同步后核对全部 16 个已知提问者 + 1 个陌生身份：最大 prompt
+  **5810/6500**、style 均保留、新三条规则均在、旧“不要用表情代替正经回答”已不存在；
+  `launchctl kickstart -k gui/501/com.wxbot` 重启 **PID 35204 → 35482**（runs=28，16:06:55
+  启动）；`tools/guest_health.py` → `ok=true group=今年一起发大财 rows=33`；宿主 heartbeat
+  `2026-12-26T16:07:07 ok`。
 
 ## 最新更新（2026-12-26 14:37：机器人回复支持发送 Unicode emoji 与微信内置小黄脸）
 
@@ -1084,7 +1563,7 @@ tail -f logs/bot.log                 # 查看日志
 - 去重键 = 归一化文本 + 方向；消息方向按块判定
 - 引用为主、文本 `@昵称` 兜底；长回复只在第一段引用
 - 额度按「群 + 成员」计数；大号 `PRIMARY_USERS` 不限量；0 点本地时间重置
-- 学习数据按群隔离；3 天预热；画像每日批量抽取；风格预热后每周刷新
+- 学习数据按群隔离；3 天预热；每天 00:00 学习前一天的画像与群聊参考
 - 不做微调；人设手写，风格由语料蒸馏；画像只存本机、可手动清空
 - 记忆只保 `@` 对话（12 轮 / 30 分钟），普通群聊只用于学习采集
 

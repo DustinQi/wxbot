@@ -93,6 +93,16 @@ def test_select_viewer_window_picks_wechat_image_viewer_other_than_main():
     )
 
 
+def test_select_viewer_window_accepts_untitled_sticker_preview():
+    windows = [
+        _win(1, 1, 0, 280, 130, 880, 640, "微信"),
+        _win(2, 1, 3, 770, 217, 200, 200, ""),
+    ]
+    assert select_viewer_window(windows, 1, main_window_id=1) == WindowInfo(
+        2, 770, 217, 200, 200
+    )
+
+
 def test_select_viewer_window_returns_none_without_image_window():
     windows = [
         _win(1, 1, 0, 0, 0, 880, 640),

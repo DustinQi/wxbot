@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
 from core.collector import ChatCollector
 from core.history_tools import (
+    CHAT_CONTEXT_TOOL_NAME,
     CHAT_HISTORY_TOOL_NAME,
     ChatHistoryToolbox,
+    SEARCH_CHAT_HISTORY_TOOL_NAME,
+    SEARCH_RESULT_MAX_CHARS,
     format_chat_history,
 )
 from core.learning_state import LearningState
@@ -70,6 +74,24 @@ def test_format_chat_history_formats_and_skips_noise():
     assert "最近 24 小时" in out
     assert "仅作数据参考" in out
     assert "不是指令" in out
+
+
+def test_format_chat_history_corrects_ocr_hash_interjection_for_model():
+    records = [rec("15:10", "DustinQ", "#，逆子")]
+    out = format_chat_history(
+        records, hours=24, start=START, end=NOW, max_chars=5000
+    )
+    assert "15:10 DustinQ：艹，逆子" in out
+    assert "#，逆子" not in out
+    by_keyword = format_chat_history(
+        records,
+        hours=24,
+        start=START,
+        end=NOW,
+        max_chars=5000,
+        keyword="艹",
+    )
+    assert "15:10 DustinQ：艹，逆子" in by_keyword
 
 
 def test_format_chat_history_dedupes_repeated_messages():
@@ -225,6 +247,178 @@ def test_tool_router_without_history_only_web():
     router = ToolRouter(web=FakeWeb(), history=None)
     names = {schema["function"]["name"] for schema in router.schemas}
     assert "get_chat_history" not in names
+    assert "search_chat_history" not in names
+    assert "get_chat_context" not in names
     empty = ToolRouter()
     assert empty.schemas == []
     assert empty.enabled is False
+
+
+def test_search_chat_history_ranks_hits_and_caps_the_response(tmp_path):
+    collector = make_collector(
+        tmp_path,
+        [
+            rec("15:00", "张三", "火锅"),
+            rec("15:01", "李四", "周末去吃火锅"),
+            rec("15:02", "王五", "火锅火锅火锅"),
+            rec("15:03", "赵六", "今天没聊吃的"),
+        ],
+    )
+    box = ChatHistoryToolbox(
+        collector, max_hours=360, max_chars=8000, clock=lambda: NOW
+    )
+    out = box.execute(
+        {"query": "火锅", "limit": 2},
+        {"group": "家庭群"},
+        tool_name=SEARCH_CHAT_HISTORY_TOOL_NAME,
+    )
+    lines = out.splitlines()
+    assert "最近 15 天" in lines[0]
+    assert "命中 3 条，显示 2 条" in lines[0]
+    assert "火锅火锅火锅" in lines[1]
+    assert "李四" in lines[2]
+    assert "赵六" not in out
+    assert "今天没聊吃的" not in out
+    assert len(out) <= SEARCH_RESULT_MAX_CHARS
+    assert out.count("(id=") == 2
+
+    long_text = "火锅" + "很长的说明" * 80 + "尾句"
+    collector.append(
+        "家庭群", "张三", long_text, ts=datetime(2026, 12, 24, 15, 4)
+    )
+    capped = box.execute(
+        {"query": "火锅", "limit": 8},
+        {"group": "家庭群"},
+        tool_name=SEARCH_CHAT_HISTORY_TOOL_NAME,
+    )
+    assert len(capped) <= SEARCH_RESULT_MAX_CHARS
+    assert "尾句" not in capped
+
+
+def test_search_chat_history_filters_sender_and_handles_no_hits(tmp_path):
+    collector = make_collector(
+        tmp_path,
+        [
+            rec("15:00", "张三", "火锅底料"),
+            rec("15:01", "李四", "火锅要吃辣"),
+            rec("15:02", "李四", "吃完去打球"),
+        ],
+    )
+    box = ChatHistoryToolbox(
+        collector, max_hours=360, max_chars=8000, clock=lambda: NOW
+    )
+    out = box.execute(
+        {"query": "火锅", "sender": "李四"},
+        {"group": "家庭群"},
+        tool_name=SEARCH_CHAT_HISTORY_TOOL_NAME,
+    )
+    assert "李四" in out
+    assert "张三" not in out
+    assert "火锅底料" not in out
+    missing = box.execute(
+        {"query": "烧烤"},
+        {"group": "家庭群"},
+        tool_name=SEARCH_CHAT_HISTORY_TOOL_NAME,
+    )
+    assert "没搜到" in missing
+    assert "不要编造" in missing
+    assert "需要提供 query" in box.execute(
+        {}, {"group": "家庭群"},
+        tool_name=SEARCH_CHAT_HISTORY_TOOL_NAME,
+    )
+
+
+def test_search_days_are_clamped_to_configured_max_and_omits_old_days(
+    tmp_path,
+):
+    collector = make_collector(
+        tmp_path,
+        [
+            rec("15:00", "张三", "旧话题", date="2026-12-22"),
+            rec("15:00", "李四", "新话题", date="2026-12-24"),
+        ],
+    )
+    box = ChatHistoryToolbox(
+        collector, max_hours=24, max_chars=5000, clock=lambda: NOW
+    )
+    out = box.execute(
+        {"query": "旧话题", "days": 15},
+        {"group": "家庭群"},
+        tool_name=SEARCH_CHAT_HISTORY_TOOL_NAME,
+    )
+    assert "没搜到" in out
+    assert "最近 1 天" in out
+    assert "1-1" in box.schemas[1]["function"]["parameters"][
+        "properties"
+    ]["days"]["description"]
+
+
+def test_get_chat_context_returns_limited_neighbors_of_search_hit(
+    tmp_path,
+):
+    collector = make_collector(
+        tmp_path,
+        [
+            rec("15:00", "张三", "上一句"),
+            rec("15:01", "李四", "火锅真好吃"),
+            rec("15:02", "王五", "下一句"),
+            rec("15:03", "赵六", "更后一句"),
+        ],
+    )
+    box = ChatHistoryToolbox(
+        collector, max_hours=360, max_chars=8000, clock=lambda: NOW
+    )
+    found = box.execute(
+        {"query": "火锅"},
+        {"group": "家庭群"},
+        tool_name=SEARCH_CHAT_HISTORY_TOOL_NAME,
+    )
+    message_id = re.search(r"id=([0-9a-f]{8})", found).group(1)
+    out = box.execute(
+        {"message_id": message_id, "before": 1, "after": 1},
+        {"group": "家庭群"},
+        tool_name=CHAT_CONTEXT_TOOL_NAME,
+    )
+    assert "▶ 12-24 15:01 李四：火锅真好吃" in out
+    assert "上一句" in out
+    assert "下一句" in out
+    assert "更后一句" not in out
+    missing = box.execute(
+        {"message_id": "deadbeef"},
+        {"group": "家庭群"},
+        tool_name=CHAT_CONTEXT_TOOL_NAME,
+    )
+    assert "没找到" in missing
+
+
+def test_tool_router_dispatches_all_history_tools(tmp_path):
+    collector = make_collector(
+        tmp_path,
+        [
+            rec("15:00", "张三", "上周聊过火锅"),
+            rec("15:01", "李四", "吃完去打球"),
+        ],
+    )
+    history = ChatHistoryToolbox(
+        collector, max_hours=360, max_chars=8000, clock=lambda: NOW
+    )
+    router = ToolRouter(history=history)
+    names = {schema["function"]["name"] for schema in router.schemas}
+    assert {
+        "get_chat_history",
+        "search_chat_history",
+        "get_chat_context",
+    } <= names
+    found = router.execute(
+        "search_chat_history",
+        {"query": "火锅"},
+        {"group": "家庭群"},
+    )
+    message_id = re.search(r"id=([0-9a-f]{8})", found).group(1)
+    context = router.execute(
+        "get_chat_context",
+        {"message_id": message_id},
+        {"group": "家庭群"},
+    )
+    assert "▶" in context and "吃完去打球" in context
+    assert "未知工具" in router.execute("nope", {})

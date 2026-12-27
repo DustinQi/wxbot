@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from config import load_config
 from core.collector import ChatCollector
@@ -10,7 +10,8 @@ from core.learning import (
     LearningScheduler,
     ProfileLearner,
     chunk_records,
-    latest_weekly_window,
+    latest_daily_window,
+    seconds_until_next_daily_boundary,
 )
 from core.learning_state import LearningState
 from core.profiles import ProfileStore
@@ -112,24 +113,76 @@ def test_extraction_prompt_has_no_sensitive_topic_filter():
     assert "健康、财务、政治" not in EXTRACTION_SYSTEM
 
 
-def test_latest_weekly_window_anchor():
-    assert latest_weekly_window(datetime(2026, 12, 21, 0, 0)) == (
-        datetime(2026, 12, 14), datetime(2026, 12, 21)
+def test_latest_daily_window_anchor():
+    assert latest_daily_window(datetime(2026, 12, 27, 0, 0)) == (
+        datetime(2026, 12, 26), datetime(2026, 12, 27)
     )
-    assert latest_weekly_window(datetime(2026, 12, 20, 23, 59)) == (
-        datetime(2026, 12, 7), datetime(2026, 12, 14)
+    assert latest_daily_window(datetime(2026, 12, 26, 23, 59)) == (
+        datetime(2026, 12, 25), datetime(2026, 12, 26)
     )
-    assert latest_weekly_window(datetime(2026, 12, 23, 17, 30)) == (
-        datetime(2026, 12, 14), datetime(2026, 12, 21)
+    assert latest_daily_window(datetime(2026, 12, 27, 17, 30)) == (
+        datetime(2026, 12, 26), datetime(2026, 12, 27)
     )
-    assert latest_weekly_window(
-        datetime(2026, 12, 23, 17, 30), 4, 9
+    assert latest_daily_window(
+        datetime(2026, 12, 27, 17, 30), 9
     ) == (
-        datetime(2026, 12, 11, 9, 0), datetime(2026, 12, 18, 9, 0)
+        datetime(2026, 12, 26, 9, 0), datetime(2026, 12, 27, 9, 0)
     )
-    assert latest_weekly_window(datetime(2027, 1, 4, 0, 0)) == (
-        datetime(2026, 12, 28), datetime(2027, 1, 4)
+    assert latest_daily_window(
+        datetime(2026, 12, 27, 8, 30), 9
+    ) == (
+        datetime(2026, 12, 25, 9, 0), datetime(2026, 12, 26, 9, 0)
     )
+
+
+def test_seconds_until_next_daily_boundary():
+    assert (
+        seconds_until_next_daily_boundary(
+            datetime(2026, 12, 27, 23, 59, 30)
+        )
+        == 30.0
+    )
+    assert (
+        seconds_until_next_daily_boundary(
+            datetime(2026, 12, 27, 0, 0)
+        )
+        == 86400.0
+    )
+    assert (
+        seconds_until_next_daily_boundary(
+            datetime(2026, 12, 27, 8, 30), 9
+        )
+        == 1800.0
+    )
+
+
+def test_scheduler_loop_wakes_at_midnight(monkeypatch):
+    now = [datetime(2026, 12, 27, 23, 59, 30)]
+
+    class StopEvent:
+        def __init__(self) -> None:
+            self.waits: list[float] = []
+
+        def wait(self, delay: float) -> bool:
+            self.waits.append(delay)
+            now[0] += timedelta(seconds=delay)
+            return len(self.waits) >= 2
+
+    event = StopEvent()
+    scheduler = LearningScheduler(
+        FakeLearner(),
+        FakeLearner(),
+        lambda: "g",
+        300,
+        RecordingLogger(),
+        stop_event=event,
+        clock=lambda: now[0],
+    )
+    runs = []
+    monkeypatch.setattr(scheduler, "run_once", lambda: runs.append(now[0]))
+    scheduler._loop()
+    assert event.waits == [30.0, 300.0]
+    assert runs == [datetime(2026, 12, 28, 0, 0)]
 
 
 def test_chunk_records_respects_message_and_char_limits():
@@ -346,7 +399,7 @@ def test_scheduler_runs_once_and_swallows_errors():
         clock=lambda: datetime(2026, 12, 23, 17, 30),
     )
     scheduler.run_once()
-    expected = ("g", datetime(2026, 12, 14), datetime(2026, 12, 21))
+    expected = ("g", datetime(2026, 12, 22), datetime(2026, 12, 23))
     assert profile.calls == [expected]
     assert style.calls == [expected]
 
@@ -370,16 +423,16 @@ def test_scheduler_protects_pending_window_and_cleans_after_done(tmp_path):
         str(tmp_path / "chat"),
         (),
         1000,
-        7,
+        1,
         state,
         RecordingLogger(),
         clock=clock,
     )
-    for day in (20, 21, 28):
+    for day in (26, 27, 28):
         collector.append(
             "g", "张三", f"m{day}", ts=datetime(2026, 12, day, 10, 0)
         )
-    # 画像已完成、群聊参考未完成：仍要保护窗口起始日 12-21
+    # 画像已完成、群聊参考未完成：仍要保护前一天的日志
     profile, style = FakeLearner(done=True), FakeLearner(done=False)
     scheduler = LearningScheduler(
         profile,
@@ -392,13 +445,13 @@ def test_scheduler_protects_pending_window_and_cleans_after_done(tmp_path):
     )
     scheduler.run_once()
     assert profile.calls[0][1:] == (
-        datetime(2026, 12, 21),
+        datetime(2026, 12, 27),
         datetime(2026, 12, 28),
     )
     names = sorted(
         p.name for p in (tmp_path / "chat").rglob("*.jsonl")
     )
-    assert names == ["2026-12-21.jsonl", "2026-12-28.jsonl"]
+    assert names == ["2026-12-27.jsonl", "2026-12-28.jsonl"]
     style.done = True
     scheduler.run_once()
     names = sorted(
@@ -418,12 +471,12 @@ def test_scheduler_protects_new_window_when_boundary_passes_during_run(
         str(tmp_path / "chat"),
         (),
         1000,
-        7,
+        1,
         state,
         RecordingLogger(),
         clock=clock,
     )
-    for day in (14, 21):
+    for day in (26, 27):
         collector.append(
             "g", "张三", f"m{day}", ts=datetime(2026, 12, day, 10, 0)
         )
@@ -447,13 +500,13 @@ def test_scheduler_protects_new_window_when_boundary_passes_during_run(
     )
     scheduler.run_once()
     assert profile.calls[0][1:] == (
-        datetime(2026, 12, 14),
-        datetime(2026, 12, 21),
+        datetime(2026, 12, 26),
+        datetime(2026, 12, 27),
     )
     names = sorted(
         p.name for p in (tmp_path / "chat").rglob("*.jsonl")
     )
-    assert names == ["2026-12-21.jsonl"]
+    assert names == ["2026-12-27.jsonl"]
 
 
 def test_scheduler_stop_is_idempotent():

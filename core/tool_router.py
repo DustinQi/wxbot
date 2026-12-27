@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from core.history_tools import CHAT_HISTORY_TOOL_NAME
+from core.history_tools import CHAT_HISTORY_TOOL_NAMES
 from core.web_tools import WEB_TOOL_SCHEMAS
 
 
@@ -17,7 +17,7 @@ class ToolRouter:
             list(WEB_TOOL_SCHEMAS) if self._web is not None else []
         )
         if self._history is not None:
-            schemas.append(self._history.schema)
+            schemas.extend(self._history.schemas)
         return schemas
 
     @property
@@ -30,11 +30,10 @@ class ToolRouter:
         arguments: dict[str, Any],
         context: Any = None,
     ) -> str:
-        if (
-            name == CHAT_HISTORY_TOOL_NAME
-            and self._history is not None
-        ):
-            return self._history.execute(arguments, context)
+        if name in CHAT_HISTORY_TOOL_NAMES and self._history is not None:
+            return self._history.execute(
+                arguments, context, tool_name=name
+            )
         if self._web is not None:
             return self._web.execute(name, arguments)
         return f"未知工具：{name}"

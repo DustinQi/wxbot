@@ -293,3 +293,37 @@ def test_parse_profile_seed():
     assert all(fact["confidence"] == 1.0 for fact in first["facts"])
     assert entries[1]["name"] == "李四"
     assert entries[1]["summary"] == "李四，老师"
+
+
+def test_preferred_name_uses_first_alias_present_in_summary(tmp_path):
+    store = ProfileStore(str(tmp_path), 50, 2000)
+    store.merge(
+        "g",
+        {
+            "members": {
+                "1.5的小黄车": {
+                    "summary": "7姐/阿7，前空姐",
+                    "facts": [
+                        {
+                            "text": "别名/称呼：766（DustinQ 说 766 就是 7 姐）。"
+                        },
+                        {"text": "别名/称呼：7姐、阿7。"},
+                    ],
+                },
+                "DustinQ": {
+                    "summary": "程序员，爱文学",
+                    "facts": [
+                        {"text": "别名/称呼：柯基（DustinQ 的绰号）。"}
+                    ],
+                },
+                "陈大力": {
+                    "summary": "江总老婆，善谈开朗",
+                    "facts": [],
+                },
+            }
+        },
+    )
+    assert store.preferred_name("g", "1.5的小黄车") == "7姐"
+    assert store.preferred_name("g", "DustinQ") == "DustinQ"
+    assert store.preferred_name("g", "陈大力") == "陈大力"
+    assert store.preferred_name("g", "陌生人") == "陌生人"

@@ -102,6 +102,7 @@ def find_quote_label_row(
     chat_pane_x_ratio: float,
     is_muted: Callable[[OcrRow], bool],
     exact_label: bool = False,
+    prefer_y: float | None = None,
 ) -> OcrRow | None:
     target = normalize_text(sender)
     if not target:
@@ -130,6 +131,11 @@ def find_quote_label_row(
         candidates.append(row)
     if not candidates:
         return None
+    if prefer_y is not None:
+        return min(
+            candidates,
+            key=lambda row: (abs(row.y - prefer_y), -row.y),
+        )
     return max(candidates, key=lambda row: row.y)
 
 
@@ -834,7 +840,9 @@ class QuoteResolver:
         alpha = pixels.rgba[3::4]
         if not alpha:
             return None
-        opaque = alpha.count(255)
+        # 图片查看器是纯白不透明窗口；自定义表情预览窗口是透明
+        # 圆角浮层，主体 alpha 为 254，透明边缘为 0。
+        opaque = sum(1 for value in alpha if value >= 128)
         if opaque < len(alpha) * VIEWER_MIN_OPAQUE_RATIO:
             return None
         region = BBox(
@@ -901,6 +909,9 @@ class QuoteResolver:
                 deps.chat_pane_x_ratio,
                 lambda row: deps.is_muted(pixels, row),
                 exact_label=True,
+                prefer_y=(
+                    label_row.y if label_row is not None else None
+                ),
             )
             if label is None:
                 return ImageQuoteResult(False, None)

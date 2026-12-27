@@ -24,7 +24,7 @@ from bridge.capture import (
     upscale_image,
 )
 from bridge.dedupe import MessageTracker
-from bridge.layout import canonical_sender
+from bridge.layout import canonical_member_alias, canonical_sender
 from bridge.monitor import Monitor, MonitorDeps
 from bridge.ocr import recognize
 from bridge.quotes import QuoteResolver, QuoteResolverDeps
@@ -40,9 +40,12 @@ from core.chat import ChatService
 from core.collector import ChatCollector
 from core.deepseek import DeepSeekClient
 from core.history_tools import ChatHistoryToolbox
+from core.image_search import ImageSearchService
+from core.image_rules import ImageRuleGate, load_image_rules
 from core.learning import LearningScheduler, ProfileLearner
 from core.learning_state import LearningState, group_key
 from core.memory import GroupMemory
+from core.morning_greeting import MorningGreetingGate, load_greeting_book
 from core.profiles import ProfileStore
 from core.prompt import PromptBuilder
 from core.quota import QuotaStore
@@ -82,7 +85,7 @@ def load_system_prompt() -> str:
     try:
         return path.read_text(encoding="utf-8").strip()
     except OSError:
-        return "你是小齐哥本人，真实群成员、诗人，说话大胆辛辣又带文采。"
+        return "你是小齐哥本人，真实、独立的群成员、诗人，说话大胆辛辣又带文采。"
 
 
 def load_persona(config: Config) -> str:
@@ -394,6 +397,32 @@ def paste_text(text: str) -> None:
     CGEventPost(kCGHIDEventTap, up)
 
 
+def paste_image_file(path: str) -> None:
+    from AppKit import NSImage, NSPasteboard
+    from Quartz import (
+        CGEventCreateKeyboardEvent,
+        CGEventPost,
+        CGEventSetFlags,
+        kCGHIDEventTap,
+        kCGEventFlagMaskCommand,
+    )
+
+    image = NSImage.alloc().initWithContentsOfFile_(path)
+    if image is None:
+        raise RuntimeError("无法读取待发送图片")
+    pasteboard = NSPasteboard.generalPasteboard()
+    pasteboard.clearContents()
+    if not pasteboard.writeObjects_([image]):
+        raise RuntimeError("无法把图片写入系统剪贴板")
+    down = CGEventCreateKeyboardEvent(None, 0x09, True)
+    up = CGEventCreateKeyboardEvent(None, 0x09, False)
+    CGEventSetFlags(down, kCGEventFlagMaskCommand)
+    CGEventSetFlags(up, kCGEventFlagMaskCommand)
+    CGEventPost(kCGHIDEventTap, down)
+    time.sleep(0.02)
+    CGEventPost(kCGHIDEventTap, up)
+
+
 def clear_input_text() -> None:
     from Quartz import (
         CGEventCreateKeyboardEvent,
@@ -450,8 +479,13 @@ def build_sender(config: Config, logger) -> Sender:
         quote_fallback_mention=config.quote_fallback_mention,
         logger=logger,
         capture_screen=capture_full_screen,
+        paste_image=paste_image_file,
     )
-    return Sender(deps)
+    return Sender(
+        deps,
+        voice_input_device=config.voice_input_device,
+        voice_output_device=config.voice_output_device,
+    )
 
 
 def build_ocr(config: Config, logger):
@@ -482,6 +516,18 @@ def build_monitor(
         config.profile_max_chars,
         logger=logger,
     )
+    morning_greeting = None
+    if config.morning_greeting_enabled:
+        greeting_book = load_greeting_book(
+            config.morning_greeting_file, logger=logger
+        )
+        if greeting_book is not None:
+            morning_greeting = MorningGreetingGate(
+                book=greeting_book,
+                profile_store=profile_store,
+                state_path=config.morning_greeting_state_file,
+                logger=logger,
+            )
     collector = None
     state = None
     if config.learning_enabled:
@@ -498,7 +544,7 @@ def build_monitor(
             logger=logger,
         )
         logger.info(
-            "chat collector enabled; cleanup runs with weekly learning"
+            "chat collector enabled; cleanup runs with daily learning"
         )
     native_web_tools_enabled = (
         config.web_search_enabled
@@ -579,7 +625,37 @@ def build_monitor(
         native_web_fallback_enabled=config.web_search_fallback_enabled,
         emoji_enabled=config.emoji_enabled,
         emoji_max_per_reply=config.emoji_max_per_reply,
+        voice_enabled=config.voice_enabled,
     )
+    image_search = None
+    image_rule_gate = None
+    if config.image_search_enabled:
+        image_search_client = DeepSeekClient(
+            api_key=config.deepseek_api_key,
+            model=config.deepseek_model,
+            base_url=config.deepseek_base_url,
+            timeout_s=30.0,
+            max_attempts=2,
+            logger=logger,
+        )
+        image_search = ImageSearchService(
+            config=config,
+            logger=logger,
+            vision_client=image_search_client,
+        )
+        if config.image_rules_enabled:
+            image_rule_gate = ImageRuleGate(
+                rules=load_image_rules(
+                    config.image_rules_file, logger
+                ),
+                daily_limit=config.image_soft_daily_limit,
+                cooldown_seconds=config.image_soft_cooldown_seconds,
+                rule_cooldown_seconds=(
+                    config.image_soft_rule_cooldown_seconds
+                ),
+                state_path=config.image_rule_state_file,
+                logger=logger,
+            )
     quota = QuotaStore(
         path=config.quota_file,
         daily_limit=config.member_daily_limit,
@@ -644,12 +720,20 @@ def build_monitor(
         members = profile_store.load(group).get("members", {})
         known = [
             *config.primary_users,
+            *(
+                alias
+                for names in config.member_aliases
+                for alias in names
+            ),
             config.bot_nickname,
             *config.bot_nickname_aliases,
             *members.keys(),
             *load_roster(config.roster_dir, group),
         ]
-        return canonical_sender(sender, known)
+        resolved = canonical_sender(sender, known)
+        return canonical_member_alias(
+            resolved, config.member_aliases
+        )
 
     deps = MonitorDeps(
         capture=lambda: capture_current_window(logger),
@@ -671,6 +755,9 @@ def build_monitor(
         sender_resolver=resolve_sender,
         crop_image=crop_image,
         scale_image=upscale_image,
+        image_search=image_search,
+        image_rules=image_rule_gate,
+        morning_greeting=morning_greeting,
     )
     monitor = Monitor(deps)
     scheduler = None
@@ -707,8 +794,7 @@ def build_monitor(
             interval_s=config.learning_check_seconds,
             logger=logger,
             collector=collector,
-            weekly_day=config.learning_weekly_day,
-            weekly_hour=config.learning_weekly_hour,
+            daily_hour=config.learning_daily_hour,
         )
     return monitor, scheduler
 

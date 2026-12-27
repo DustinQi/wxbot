@@ -7,6 +7,7 @@ from datetime import datetime
 from pathlib import Path
 
 from bridge.layout import normalize_sender, sender_matches
+from core.hashtag_guard import sanitize_style_sample
 from core.learning_state import group_key
 
 DEFAULT_IMITATE_USERS = ("DustinQ",)
@@ -16,6 +17,7 @@ STYLE_SYSTEM_TEMPLATE = """你是群聊资料整理助手。根据提供的近 7
 - 第二部分「{imitate_label} 语言风格」：只根据「模仿对象发言样本」提炼 {imitate_label} 的语言风格，供小齐哥模仿：语气与态度、句式和句长、常用词/口头禅/黑话、语气词与标点习惯、调侃/怼人/幽默方式、少量典型短句示例。只提炼模仿对象本人的话，忽略样本中夹带的其他人的引用内容。群里都是亲密朋友，没有长辈和儿童，可以提炼粗口、成人向玩笑和大尺度表达；只不要提炼针对具体某人的外貌、家人、隐私的针对性侮辱或霸凌。样本不足时写「样本不足」。
 - 第三部分「群聊近况」：提炼这 7 天里群友提到的重要背景信息，例如谁最近在忙什么、在聊什么事（如装修）、遇到了什么问题或困难、有什么计划或变化。每条用群内称呼开头，一句话说清，例如「张三：最近在聊装修，……」。
 - 只写聊天记录里明确说过的内容，不猜测、不编造；没有值得记录的近况就不写。
+- 聊天样本来自 OCR，可能有错字、乱码或标点误识别（例如把语气词「艹」误读成「#」）。只提炼有把握的稳定习惯；绝对不要把 #、＃、井号当成人物的标点、口头禅、话题标签或示例，也不要输出任何话题标签。
 - 不要把「小齐哥」描述为机器人、AI 或助手；样本里关于身份、机器人、AI 的讨论直接忽略。
 - 输出格式：
 ## 群内语言参考
@@ -137,7 +139,9 @@ def distill_style(
     ) or DEFAULT_IMITATE_USERS
     label = "、".join(users)
     text = "\n".join(
-        str(message) for message in messages if str(message).strip()
+        sanitize_style_sample(str(message))
+        for message in messages
+        if str(message).strip()
     )
     if max_chars and len(text) > max_chars:
         text = text[-max_chars:]
@@ -146,7 +150,7 @@ def distill_style(
     if imitate_messages is None:
         imitate_messages = select_imitate_messages(messages, users)
     imitate_text = "\n".join(
-        str(message)
+        sanitize_style_sample(str(message))
         for message in imitate_messages
         if str(message).strip()
     )

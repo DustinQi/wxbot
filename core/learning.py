@@ -20,16 +20,26 @@ EXTRACTION_SYSTEM = """你是家庭群资料整理助手。根据聊天记录和
 """
 
 
-def latest_weekly_window(
-    now: datetime, weekday: int = 0, hour: int = 0
+def latest_daily_window(
+    now: datetime, hour: int = 0
 ) -> tuple[datetime, datetime]:
-    candidate = now.replace(
+    boundary = now.replace(
         hour=hour, minute=0, second=0, microsecond=0
     )
-    candidate -= timedelta(days=(candidate.weekday() - weekday) % 7)
-    if candidate > now:
-        candidate -= timedelta(days=7)
-    return candidate - timedelta(days=7), candidate
+    if boundary > now:
+        boundary -= timedelta(days=1)
+    return boundary - timedelta(days=1), boundary
+
+
+def seconds_until_next_daily_boundary(
+    now: datetime, hour: int = 0
+) -> float:
+    boundary = now.replace(
+        hour=hour, minute=0, second=0, microsecond=0
+    )
+    if boundary <= now:
+        boundary += timedelta(days=1)
+    return max(0.0, (boundary - now).total_seconds())
 
 
 def chunk_records(
@@ -250,8 +260,7 @@ class LearningScheduler:
         stop_event: threading.Event | None = None,
         collector: ChatCollector | None = None,
         clock: Callable[[], datetime] = datetime.now,
-        weekly_day: int = 0,
-        weekly_hour: int = 0,
+        daily_hour: int = 0,
     ) -> None:
         self._profile_learner = profile_learner
         self._style_learner = style_learner
@@ -261,16 +270,15 @@ class LearningScheduler:
         self._stop_event = stop_event or threading.Event()
         self._collector = collector
         self._clock = clock
-        self._weekly_day = weekly_day
-        self._weekly_hour = weekly_hour
+        self._daily_hour = daily_hour
         self._thread: threading.Thread | None = None
 
     def run_once(self) -> None:
         group = self._group_provider()
         if not group:
             return
-        window_start, window_end = latest_weekly_window(
-            self._clock(), self._weekly_day, self._weekly_hour
+        window_start, window_end = latest_daily_window(
+            self._clock(), self._daily_hour
         )
         for name, learner in (
             ("profile", self._profile_learner),
@@ -283,8 +291,8 @@ class LearningScheduler:
 
         if self._collector is None:
             return
-        fresh_start, _ = latest_weekly_window(
-            self._clock(), self._weekly_day, self._weekly_hour
+        fresh_start, _ = latest_daily_window(
+            self._clock(), self._daily_hour
         )
         pending = not all(
             learner.window_done(group, window_start)
@@ -310,7 +318,15 @@ class LearningScheduler:
             self._logger.exception("chat log cleanup failed")
 
     def _loop(self) -> None:
-        while not self._stop_event.wait(self._interval):
+        while True:
+            delay = min(
+                self._interval,
+                seconds_until_next_daily_boundary(
+                    self._clock(), self._daily_hour
+                ),
+            )
+            if self._stop_event.wait(delay):
+                return
             self.run_once()
 
     def start(self) -> None:

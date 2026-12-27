@@ -436,3 +436,15 @@ class VisualTransport:
         if msg_ref is None:
             return self.send_text(group, text)
         return bool(self._sender.send_text(text, quote=msg_ref))
+
+    def send_voice(self, group: str, audio_path: str) -> bool:
+        send_voice = getattr(self._sender, "send_voice", None)
+        if send_voice is None:
+            return False
+        return bool(send_voice(audio_path))
+
+    def send_image(self, group: str, image_path: str) -> bool:
+        send_image = getattr(self._sender, "send_image", None)
+        if send_image is None:
+            return False
+        return bool(send_image(image_path))

@@ -1,4 +1,5 @@
 from bridge.layout import (
+    canonical_member_alias,
     canonical_sender,
     find_sidebar_chat_row,
     group_allowed,
@@ -249,6 +250,14 @@ def test_canonical_sender_prefers_known_spelling_on_exact_match():
     assert canonical_sender("一颗苹果、", known) == "一颗苹果、"
     assert canonical_sender("一颗苹果：", known) == "一颗苹果、"
     assert canonical_sender("我看你们熄。", known) == "我看你们熄"
+
+
+def test_canonical_member_alias_uses_first_name_and_tolerates_punctuation():
+    groups = (("DustinQ", "我看你们熄"),)
+    assert canonical_member_alias("我看你们熄", groups) == "DustinQ"
+    assert canonical_member_alias("我看你们熄。", groups) == "DustinQ"
+    assert canonical_member_alias("DustinQ", groups) == "DustinQ"
+    assert canonical_member_alias("陌生人", groups) == "陌生人"
 
 
 def test_pick_sender_label_recovers_single_char_name_above_bubble():

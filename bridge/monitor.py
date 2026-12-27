@@ -47,6 +47,9 @@ class MonitorDeps:
         Callable[[Any, float, float, float, float], Any] | None
     ) = None
     scale_image: Callable[[Any, float], Any] | None = None
+    image_search: Any = None
+    image_rules: Any = None
+    morning_greeting: Any = None
 
 
 class Monitor:
@@ -76,6 +79,9 @@ class Monitor:
             logger=deps.logger,
             collector=deps.collector,
             quota=deps.quota,
+            image_search=deps.image_search,
+            image_rules=deps.image_rules,
+            morning_greeting=deps.morning_greeting,
         )
 
     @property

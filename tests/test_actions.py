@@ -28,6 +28,7 @@ class FakeDeps:
         self._size = size
         self.clicks = []
         self.paste_calls = []
+        self.paste_image_calls = []
         self.sleeps = []
         self.clear_calls = 0
         self.activations = 0
@@ -69,6 +70,9 @@ class FakeDeps:
 
     def paste(self, text):
         self.paste_calls.append(text)
+
+    def paste_image(self, path):
+        self.paste_image_calls.append(path)
 
     def clear_input(self):
         self.clear_calls += 1
@@ -617,3 +621,30 @@ def test_sender_quote_fallback_closes_unconfirmed_quote_card():
     assert deps.escapes == 1
     assert deps.paste_calls == ["@DustinQ 回复"]
     assert len(deps.clicks) == 5
+
+
+def test_sender_image_pastes_and_clicks_send(tmp_path):
+    path = tmp_path / "cat.jpg"
+    path.write_bytes(b"fake-cat-image")
+    deps = FakeDeps([[SEND]])
+    assert Sender(deps).send_image(str(path)) is True
+    assert deps.paste_image_calls == [str(path)]
+    assert deps.paste_calls == []
+    assert deps.clicks
+    # 第一次点输入框，最后一次点发送按钮
+    assert len(deps.clicks) >= 2
+
+
+def test_sender_image_clears_draft_when_send_button_missing(tmp_path):
+    path = tmp_path / "cat.jpg"
+    path.write_bytes(b"fake-cat-image")
+    deps = FakeDeps([[OcrRow("没有按钮", 0, 0, 10, 10)]] * 3)
+    assert Sender(deps).send_image(str(path)) is False
+    assert deps.paste_image_calls == [str(path)]
+    assert deps.clear_calls >= 2
+
+
+def test_sender_image_rejects_missing_file(tmp_path):
+    deps = FakeDeps([])
+    assert Sender(deps).send_image(str(tmp_path / "missing.jpg")) is False
+    assert deps.paste_image_calls == []

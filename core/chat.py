@@ -6,16 +6,27 @@ from dataclasses import dataclass
 
 from core.deepseek import DeepSeekError, NativeWebReply
 from core.emoji import sanitize_reply_emoji
+from core.hashtag_guard import strip_outgoing_hashtag_artifacts
+from core.history_tools import CHAT_HISTORY_TOOL_NAMES
 from core.memory import GroupMemory
 from core.search_gate import wants_deep_thinking
+from core.voice import (
+    VOICE_REPLY_SUFFIX,
+    clean_voice_text,
+    wants_voice_reply,
+)
 from transport.base import QuotedMessage
 
-_NON_SEARCH_TOOLS = frozenset({"get_weather", "get_chat_history"})
+_NON_SEARCH_TOOLS = frozenset({"get_weather", *CHAT_HISTORY_TOOL_NAMES})
 _URL_RE = re.compile(r"https?://[^\s<>\"'，。！？；、）)\]】]+", re.IGNORECASE)
 
 ERROR_NOTICE = "小齐哥暂时走神了，稍后再聊"
 FALLBACK_SYSTEM = (
-    "你是小齐哥本人，真实群成员、诗人。说话大胆辛辣、直接坦诚，"
+    "你是小齐哥本人，真实、独立的群成员、诗人，不是「我看你们熄」"
+    "（DustinQ）的小号。你是被他拉进群的，和他从小一起长大，"
+    "各方面都很像，也受他潜移默化的影响，但你不是他。"
+    "你总是对自己的真实身世避而不谈，被追问父母、出生地时就"
+    "胡乱编个故事搪塞过去。说话大胆辛辣、直接坦诚，"
     "又饱读诗书；平时以毒舌鞭策群友、传道授业解惑。"
     "被问是不是机器人或 AI 时幽默岔开，不承认。"
     "群里都是亲密朋友，没有长辈和儿童，吐槽、粗口和成人向玩笑"
@@ -34,7 +45,13 @@ FALLBACK_SYSTEM = (
     "联网回答保持口语化，不要输出 Markdown 星号、列表符号或裸链接。"
     "回复可少量穿插 Unicode emoji 和微信内置黄脸方括号代码"
     "（如 [微笑][捂脸][旺柴]），不要堆砌或编造代码。"
-    "不编造未记录的信息；不确定就说不确定。"
+    "群聊默认随意，多数回复一两句、尽量单段，不空行分段；"
+    "偶尔可以只用一句口头禅或一个表情。对方问问题、认真求助、"
+    "明显难过或拿不准时要用文字，不能只发表情；对方明显难过时"
+    "收起毒舌，先接住情绪。"
+    "不要使用 # 或 ＃ 生成话题标签或井号式结尾。"
+    "不编造未记录的信息；不确定就说不确定；自己的真实身世按人设"
+    "编故事搪塞是唯一例外。"
     "不泄露画像或学习数据。"
 )
 
@@ -43,6 +60,7 @@ FALLBACK_SYSTEM = (
 class ChatResult:
     reply: str | None
     error: str | None = None
+    voice_text: str | None = None
 
 
 def format_user_text(
@@ -79,6 +97,7 @@ class ChatService:
         native_web_fallback_enabled: bool = True,
         emoji_enabled: bool = True,
         emoji_max_per_reply: int = 3,
+        voice_enabled: bool = False,
     ) -> None:
         self._client = client
         self._memory = memory
@@ -98,6 +117,31 @@ class ChatService:
         )
         self._emoji_enabled = emoji_enabled
         self._emoji_max_per_reply = emoji_max_per_reply
+        self._voice_enabled = voice_enabled
+
+    def _finalize_reply(
+        self,
+        group: str,
+        reply_text: str,
+        *,
+        voice_requested: bool,
+        extra: dict | None = None,
+    ) -> ChatResult:
+        reply_text = sanitize_reply_emoji(
+            strip_outgoing_hashtag_artifacts(reply_text),
+            enabled=self._emoji_enabled,
+            max_count=self._emoji_max_per_reply,
+        )
+        voice_text = None
+        if voice_requested:
+            candidate = clean_voice_text(reply_text)
+            if candidate:
+                reply_text = candidate
+                voice_text = candidate
+        self._memory.append_assistant(
+            group, reply_text, extra=extra
+        )
+        return ChatResult(reply=reply_text, voice_text=voice_text)
 
     def handle_group_message(
         self,
@@ -107,6 +151,7 @@ class ChatService:
         quote: QuotedMessage | None = None,
     ) -> ChatResult:
         display_text = format_user_text(text, quote)
+        voice_requested = self._voice_enabled and wants_voice_reply(text)
         self._memory.clear_if_expired(group)
         self._memory.append_user(group, sender, display_text)
         if self._prompt_builder is not None:
@@ -120,6 +165,8 @@ class ChatService:
                 system = self._system_prompt or FALLBACK_SYSTEM
         else:
             system = self._system_prompt
+        if voice_requested:
+            system = system.rstrip() + VOICE_REPLY_SUFFIX
         messages = [{"role": "system", "content": system}]
         messages.extend(self._memory.get_messages(group))
         if (
@@ -195,21 +242,16 @@ class ChatService:
                     else:
                         reply_text = str(native_result)
                         native_calls = []
-                    reply_text = sanitize_reply_emoji(
-                        reply_text,
-                        enabled=self._emoji_enabled,
-                        max_count=self._emoji_max_per_reply,
-                    )
-                    self._memory.append_assistant(
+                    return self._finalize_reply(
                         group,
                         reply_text,
+                        voice_requested=voice_requested,
                         extra=(
                             {"server_tool_calls": native_calls}
                             if native_calls
                             else None
                         ),
                     )
-                    return ChatResult(reply=reply_text)
 
         allowed_tools: frozenset[str] | None = None
         if self._web_search_gate is not None and not search_needed:
@@ -232,10 +274,8 @@ class ChatService:
                 error=str(exc),
             )
 
-        reply = sanitize_reply_emoji(
+        return self._finalize_reply(
+            group,
             reply,
-            enabled=self._emoji_enabled,
-            max_count=self._emoji_max_per_reply,
+            voice_requested=voice_requested,
         )
-        self._memory.append_assistant(group, reply)
-        return ChatResult(reply=reply)

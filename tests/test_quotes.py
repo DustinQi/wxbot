@@ -117,6 +117,27 @@ def test_find_quote_label_row_matches_muted_sender_row():
     )
 
 
+def test_find_quote_label_row_prefers_label_near_parsed_quote():
+    top = OcrRow("DustinQ：", 762, 340, 103, 27)
+    bottom = OcrRow("DustinQ：", 762, 878, 103, 27)
+    rows = [top, bottom]
+    muted = lambda row: row in (top, bottom)
+    assert (
+        find_quote_label_row(
+            rows, "DustinQ", "", 1760, 1280, 0.32, muted,
+            exact_label=True,
+        )
+        == bottom
+    )
+    assert (
+        find_quote_label_row(
+            rows, "DustinQ", "", 1760, 1280, 0.32, muted,
+            exact_label=True, prefer_y=top.y,
+        )
+        == top
+    )
+
+
 def test_find_return_button_keeps_standalone_row():
     standalone = OcrRow("＜回到引用位置", 1498, 928, 182, 30)
     assert (
@@ -309,6 +330,15 @@ def _paint(buffer, box, color):
     return PixelBuffer(buffer.width, buffer.height, bytes(data))
 
 
+def _translucent_sticker_buffer(width=400, height=400):
+    data = bytearray(width * height * 4)
+    for y in range(50, 350):
+        for x in range(50, 350):
+            i = (y * width + x) * 4
+            data[i : i + 4] = bytes((120, 120, 120, 254))
+    return PixelBuffer(width, height, bytes(data))
+
+
 def test_locate_thumbnail_finds_region_right_of_label():
     label = OcrRow("DustinQ：", 380, 340, 60, 20)
     rows = [OcrRow("bot-test （2）", 300, 20, 100, 20), label]
@@ -494,6 +524,41 @@ def test_resolve_image_waits_for_viewer_content_to_render():
     )
     assert encoded == [rendered_viewer]
     assert VIEWER_RENDER_POLL_INTERVAL_S in rec.sleeps
+    assert rec.escapes == 1
+
+
+def test_resolve_image_accepts_translucent_sticker_preview():
+    label = OcrRow("DustinQ：", 380, 340, 60, 20)
+    main_pixels = _paint(
+        _pixel_buffer(880, 640), BBox(450, 335, 30, 45), (20, 120, 200)
+    )
+    main_image = FakeImage(
+        [OcrRow("bot-test （2）", 300, 20, 100, 20), label],
+        size=(880, 640),
+        pixels=main_pixels,
+    )
+    preview_image = FakeImage(
+        [],
+        size=(400, 400),
+        pixels=_translucent_sticker_buffer(),
+    )
+    preview_window = WindowInfo(2, 300, 100, 200, 200)
+    resolver, rec = make_deps(
+        [main_image, preview_image],
+        [],
+        image_pixels=lambda image: image.pixels,
+        is_muted=lambda pixels, row: row == label,
+        find_viewer_window=lambda window, exclude_ids: preview_window,
+        encode_image_data_url=lambda image, **kwargs: (
+            "data:image/jpeg;base64,STICKER"
+        ),
+    )
+    result = resolver.resolve_image(
+        "DustinQ", main_image, main_image.rows
+    )
+    assert result == ImageQuoteResult(
+        True, "data:image/jpeg;base64,STICKER"
+    )
     assert rec.escapes == 1
 
 

@@ -1,0 +1,32 @@
+{
+  "rules": [
+    {
+      "id": "defend",
+      "description": "被骂或被要求反驳、怼回去时，偶尔回一张回怼图",
+      "keywords": ["反驳", "怼回去", "怼他", "回怼", "骂回去", "反击"],
+      "query": "无语 回怼 表情包",
+      "probability": 0.35
+    },
+    {
+      "id": "showbiz",
+      "description": "要求来点节目效果或整活时，偶尔回一张搞笑图",
+      "keywords": ["节目效果", "整活", "整个活", "整点活", "斗图"],
+      "query": "搞笑 整活 表情包",
+      "probability": 0.35
+    },
+    {
+      "id": "laugh",
+      "description": "聊天里出现笑死、绷不住等情绪词时，偶尔回一张笑哭图",
+      "keywords": ["笑死", "笑不活", "绷不住", "笑喷", "蚌埠住"],
+      "query": "笑死 表情包",
+      "probability": 0.1
+    },
+    {
+      "id": "speechless",
+      "description": "聊天里出现无语、服了、裂开等情绪词时，偶尔回一张无语图",
+      "keywords": ["无语", "服了", "裂开"],
+      "query": "无语 表情包",
+      "probability": 0.1
+    }
+  ]
+}

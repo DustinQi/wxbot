@@ -167,6 +167,29 @@ def test_distill_style_includes_imitate_style_section_and_samples():
     assert "DustinQ：歇鸡" in user
 
 
+def test_distill_style_cleans_ocr_hash_noise_before_sending_samples():
+    client = FakeClient("参考")
+    distill_style(
+        client,
+        [
+            "DustinQ：#，逆子",
+            "DustinQ：别搞",
+            "群友甲：#上海 #出租车",
+        ],
+        100,
+    )
+    system = client.calls[0][0]["content"]
+    user = client.calls[0][1]["content"]
+    assert "OCR" in system
+    assert "误读成「#」" in system
+    assert "不要把 #、＃、井号" in system
+    assert "DustinQ：艹，逆子" in user
+    assert "DustinQ：别搞" in user
+    assert "群友甲：上海 出租车" in user
+    assert "#" not in user
+    assert "＃" not in user
+
+
 def test_select_imitate_messages_filters_by_user():
     msgs = [
         "群友甲：hi",
@@ -200,6 +223,23 @@ def test_style_learner_passes_imitate_samples(tmp_path):
     user = client.calls[0][1]["content"]
     assert "## DustinQ 语言风格" in system
     assert "DustinQ：别搞" in user
+
+
+def test_style_learner_does_not_teach_ocr_hash_as_punctuation(tmp_path):
+    learner, collector, state, client, _ = make_learner(tmp_path)
+    collector.append(
+        "g", "DustinQ", "#，逆子", ts=datetime(2026, 12, 13, 20, 0)
+    )
+    collector.append(
+        "g", "DustinQ", "别搞", ts=datetime(2026, 12, 13, 20, 1)
+    )
+    state.update_group("g", warmup_complete=True)
+    assert learner.run_once("g", *WINDOW, force=True) is True
+    user = client.calls[0][1]["content"]
+    assert "DustinQ：艹，逆子" in user
+    assert "DustinQ：#，逆子" not in user
+    assert "#" not in user
+    assert "＃" not in user
 
 
 def test_style_learner_respects_configured_imitate_user(tmp_path):

@@ -61,6 +61,50 @@ def test_build_monitor_wires_web_search_gate(tmp_path, monkeypatch):
     assert disabled_monitor._deps.chat._web_search_gate is None
 
 
+def test_build_monitor_wires_image_search_when_enabled(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "false",
+            "IMAGE_SEARCH_ENABLED": "true",
+        }
+    )
+    monitor, _ = build_monitor(config, logging.getLogger("test"))
+    assert monitor._deps.image_search is not None
+    assert monitor._runtime._image_search is monitor._deps.image_search
+
+    disabled = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "false",
+        }
+    )
+    disabled_monitor, _ = build_monitor(
+        disabled, logging.getLogger("test")
+    )
+    assert disabled_monitor._deps.image_search is None
+
+
+def test_build_monitor_wires_image_rule_gate(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "false",
+            "IMAGE_SEARCH_ENABLED": "true",
+            "IMAGE_RULES_ENABLED": "true",
+        }
+    )
+    monitor, _ = build_monitor(config, logging.getLogger("test"))
+    gate = monitor._deps.image_rules
+    assert gate is not None
+    assert monitor._runtime._image_rules is gate
+    assert gate._daily_limit == 30
+    assert gate._cooldown_seconds == 300
+    assert gate._rule_cooldown_seconds == 600
+
+
 def test_build_monitor_wires_web_search_provider(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     config = load_config(
@@ -210,8 +254,18 @@ def test_build_monitor_wires_chat_history_tool(tmp_path, monkeypatch):
         "properties"
     ]["hours"]["description"]
     assert "12" in hours_desc
+    names = {
+        schema["function"]["name"] for schema in schemas
+    }
+    assert {
+        "get_chat_history",
+        "search_chat_history",
+        "get_chat_context",
+    } <= names
     prompt = chat._prompt_builder.build("bot-test", "DustinQ")
     assert "get_chat_history" in prompt
+    assert "search_chat_history" in prompt
+    assert "get_chat_context" in prompt
 
 
 def test_build_monitor_omits_chat_history_when_disabled(
@@ -230,8 +284,49 @@ def test_build_monitor_omits_chat_history_when_disabled(
         for schema in chat._client._tool_schemas
     }
     assert "get_chat_history" not in names
+    assert "search_chat_history" not in names
+    assert "get_chat_context" not in names
     prompt = chat._prompt_builder.build("bot-test", "DustinQ")
     assert "get_chat_history" not in prompt
+    assert "search_chat_history" not in prompt
+    assert "get_chat_context" not in prompt
+
+
+def test_build_monitor_wires_morning_greeting_when_enabled(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "false",
+            "MORNING_GREETING_ENABLED": "true",
+            "MORNING_GREETING_FILE": str(
+                root / "prompts" / "morning_greeting.json"
+            ),
+            "MORNING_GREETING_STATE_FILE": str(
+                tmp_path / "morning_state.json"
+            ),
+        }
+    )
+    monitor, _ = build_monitor(config, logging.getLogger("test"))
+    assert monitor._runtime._morning_greeting is not None
+    assert (
+        monitor._runtime._morning_greeting
+        is monitor._deps.morning_greeting
+    )
+
+
+def test_build_monitor_omits_morning_greeting_by_default(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    config = load_config({**BASE, "LEARNING_ENABLED": "false"})
+    monitor, _ = build_monitor(config, logging.getLogger("test"))
+    assert monitor._runtime._morning_greeting is None
 
 
 def test_switch_chat_and_back_clicks_fallback_then_group(monkeypatch):
@@ -346,16 +441,38 @@ def test_persona_and_system_prompt_files_have_full_persona():
         "1992",
         "诗人",
         "马尔克斯",
+        "莫言",
+        "余华",
+        "柳永",
+        "辛弃疾",
         "万能青年旅店",
         "Coldplay",
+        "棱镜",
         "莫奈",
+        "印象派",
+        "唱、跳、rap、篮球",
+        "埃利斯顿商学院",
+        "流行语",
+        "王阳明",
+        "达芬奇",
+        "天文地理",
+        "女人的心",
         "毒舌",
-        "六耳猕猴",
+        "独立",
+        "拉进群",
+        "从小一起长大",
+        "潜移默化",
+        "真实身世",
+        "父母",
+        "出生地",
         "传道授业解惑",
+        "我看你们熄",
     ):
         assert token in persona or token in system
     assert "承认自己是 AI 助手" not in persona
     assert "不冒充大号" not in persona
+    assert "六耳猕猴" not in persona
+    assert "六耳猕猴" not in system
     assert "家庭群里的 AI 助手" not in system
     assert "智能助手" not in system
 
@@ -486,3 +603,22 @@ def test_build_monitor_wires_sender_canonicalization(tmp_path, monkeypatch):
     assert resolve is not None
     assert resolve("bot-test", "DustinO") == "DustinQ"
     assert resolve("bot-test", "陌生人") == "陌生人"
+
+
+def test_build_monitor_unifies_configured_member_aliases(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "false",
+            "MEMBER_ALIASES": "DustinQ,我看你们熄",
+        }
+    )
+    monitor, _ = build_monitor(config, logging.getLogger("test"))
+    resolve = monitor._transport._sender_resolver
+    assert resolve is not None
+    assert resolve("bot-test", "我看你们熄") == "DustinQ"
+    assert resolve("bot-test", "我看你们熄。") == "DustinQ"
+    assert resolve("bot-test", "DustinO") == "DustinQ"

@@ -24,25 +24,21 @@ def test_learning_config_defaults():
     assert cfg.learning_enabled is True
     assert cfg.learning_store_chat_log is True
     assert cfg.chat_log_dir == "runtime/chat_log"
-    assert cfg.learning_retention_days == 7
+    assert cfg.learning_retention_days == 15
     assert cfg.learning_max_messages == 200000
     assert cfg.learning_excluded_members == ()
-    assert cfg.learning_weekly_day == 0
-    assert cfg.learning_weekly_hour == 0
+    assert cfg.learning_daily_hour == 0
 
 
-def test_learning_weekly_config_validation():
+def test_learning_daily_hour_validation():
     cfg = load_config(
-        {**BASE, "LEARNING_WEEKLY_DAY": "6", "LEARNING_WEEKLY_HOUR": "23"}
+        {**BASE, "LEARNING_DAILY_HOUR": "23"}
     )
-    assert cfg.learning_weekly_day == 6
-    assert cfg.learning_weekly_hour == 23
+    assert cfg.learning_daily_hour == 23
     for env in (
-        {"LEARNING_WEEKLY_DAY": "7"},
-        {"LEARNING_WEEKLY_DAY": "-1"},
-        {"LEARNING_WEEKLY_DAY": "x"},
-        {"LEARNING_WEEKLY_HOUR": "24"},
-        {"LEARNING_WEEKLY_HOUR": "-1"},
+        {"LEARNING_DAILY_HOUR": "24"},
+        {"LEARNING_DAILY_HOUR": "-1"},
+        {"LEARNING_DAILY_HOUR": "x"},
     ):
         with pytest.raises(ConfigError):
             load_config({**BASE, **env})
@@ -62,9 +58,29 @@ def test_invalid_quote_mode_raises():
 def test_quota_config_defaults():
     cfg = load_config(BASE)
     assert cfg.primary_users == ("DustinQ",)
+    assert cfg.member_aliases == ()
     assert cfg.member_daily_limit == 50
     assert cfg.quota_notice_enabled is True
     assert cfg.quota_file == "runtime/quota.json"
+
+
+def test_member_aliases_are_parsed_as_ordered_groups():
+    cfg = load_config(
+        {
+            **BASE,
+            "MEMBER_ALIASES": "DustinQ,我看你们熄; Dustin, 大号",
+        }
+    )
+    assert cfg.member_aliases == (
+        ("DustinQ", "我看你们熄"),
+        ("Dustin", "大号"),
+    )
+
+
+def test_member_aliases_reject_singletons_and_cross_group_duplicates():
+    for value in ("DustinQ", "DustinQ,我看你们熄;我看你们熄,大号"):
+        with pytest.raises(ConfigError):
+            load_config({**BASE, "MEMBER_ALIASES": value})
 
 
 def test_missing_primary_users_raises():
@@ -89,7 +105,38 @@ def test_profile_config_defaults():
 def test_prompt_config_defaults():
     cfg = load_config(BASE)
     assert cfg.persona_path == "prompts/persona.md"
-    assert cfg.prompt_max_chars == 5000
+    assert cfg.prompt_max_chars == 7500
+
+
+def test_morning_greeting_config_defaults():
+    cfg = load_config(BASE)
+    assert cfg.morning_greeting_enabled is False
+    assert cfg.morning_greeting_file == "prompts/morning_greeting.json"
+    assert (
+        cfg.morning_greeting_state_file
+        == "runtime/morning_greeting_state.json"
+    )
+    enabled = load_config(
+        {**BASE, "MORNING_GREETING_ENABLED": "true"}
+    )
+    assert enabled.morning_greeting_enabled is True
+
+
+def test_voice_config_defaults():
+    cfg = load_config(BASE)
+    assert cfg.voice_enabled is False
+    assert cfg.voice_tts_voice == "tide"
+    assert cfg.voice_max_chars == 180
+    assert cfg.voice_max_seconds == 55.0
+    assert cfg.voice_tts_timeout_seconds == 30.0
+    assert cfg.voice_gain_db == 30.0
+    assert cfg.voice_input_device == "BlackHole 2ch"
+    assert cfg.voice_output_device == "Apple Virtual Sound Device"
+
+
+def test_voice_max_seconds_rejects_over_wechat_limit():
+    with pytest.raises(ConfigError):
+        load_config({**BASE, "VOICE_MAX_SECONDS": "61"})
 
 
 def test_style_config_defaults():
@@ -127,11 +174,40 @@ def test_web_search_config_defaults():
     assert cfg.web_search_fallback_enabled is True
     assert cfg.anysearch_api_key == ""
     assert cfg.anysearch_base_url == "https://api.anysearch.com"
+    assert cfg.image_search_enabled is False
+    assert cfg.image_search_max_results == 6
+    assert cfg.image_search_timeout_seconds == 20
     assert cfg.chat_history_enabled is True
-    assert cfg.chat_history_max_hours == 24
+    assert cfg.chat_history_max_hours == 360
     assert cfg.chat_history_max_chars == 8000
     assert cfg.refresh_chat_on_stale is True
     assert cfg.refresh_fallback_chat == "DustinQ"
+
+
+def test_image_search_config_can_be_enabled():
+    cfg = load_config(
+        {
+            **BASE,
+            "IMAGE_SEARCH_ENABLED": "true",
+            "IMAGE_SEARCH_MAX_RESULTS": "10",
+            "IMAGE_SEARCH_TIMEOUT_SECONDS": "12",
+        }
+    )
+    assert cfg.image_search_enabled is True
+    assert cfg.image_search_max_results == 10
+    assert cfg.image_search_timeout_seconds == 12
+    with pytest.raises(ConfigError):
+        load_config({**BASE, "IMAGE_SEARCH_MAX_RESULTS": "11"})
+
+
+def test_image_rule_config_defaults():
+    cfg = load_config(BASE)
+    assert cfg.image_rules_enabled is False
+    assert cfg.image_soft_daily_limit == 30
+    assert cfg.image_soft_cooldown_seconds == 300
+    assert cfg.image_soft_rule_cooldown_seconds == 600
+    assert cfg.image_rules_file == "prompts/image_rules.json"
+    assert cfg.image_rule_state_file == "runtime/image_rules_state.json"
 
 
 def test_emoji_config_defaults_and_validation():
@@ -207,7 +283,7 @@ def test_chat_history_config_validation():
     assert cfg.chat_history_max_chars == 3000
     for env in (
         {"CHAT_HISTORY_MAX_HOURS": "0"},
-        {"CHAT_HISTORY_MAX_HOURS": "169"},
+        {"CHAT_HISTORY_MAX_HOURS": "361"},
         {"CHAT_HISTORY_MAX_HOURS": "x"},
         {"CHAT_HISTORY_MAX_CHARS": "100"},
         {"CHAT_HISTORY_MAX_CHARS": "8001"},

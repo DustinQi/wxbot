@@ -38,3 +38,9 @@ class Transport(Protocol):
         self, group: str, msg_ref: Any, text: str
     ) -> bool:
         ...
+
+    def send_voice(self, group: str, audio_path: str) -> bool:
+        ...
+
+    def send_image(self, group: str, image_path: str) -> bool:
+        ...
