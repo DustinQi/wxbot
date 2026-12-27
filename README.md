@@ -4,7 +4,7 @@
 
 群聊原文日志默认保留 15 天（`LEARNING_RETENTION_DAYS=15`）。`get_chat_history` 用于按时间回顾近期聊天；`search_chat_history` 用短关键词检索更早的群聊，只返回最相关的 5～8 条片段（≤2000 字符）；`get_chat_context` 用搜索结果的 id 查看前后 2～3 条上下文。搜索只扫描本地 JSONL，日均为 KB 级，不把全部聊天塞进提示词或工具返回。
 
-早安功能（`MORNING_GREETING_ENABLED=true`）：本地时间 08:30～09:00 内，引用当天第一位非 @机器人 的群友消息，发送三行：`小齐哥向{画像常用称呼}道早安～`、当天若有主要节日则加一句节日祝语、最后从固定名句库随机抽一句并署 `——加西亚·马尔克斯`。没有节日就省略第二行；窗口内无发言则不发；每天每群最多一次并持久化到 `runtime/morning_greeting_state.json`。节日和名句都在 `prompts/morning_greeting.json`，同日多条节日取列表第一条；农历节日表含 2027 年，跨年时补下一年。重启后不从日志补发。
+早安功能（`MORNING_GREETING_ENABLED=true`）：本地时间 08:30～09:00 内，引用当天第一位非 @机器人 的群友消息，发送三行：`小齐哥向{画像常用称呼}道早安～`、当天若有主要节日则加一句节日祝语、最后从固定 50 条名句库随机抽一句并署 `——加西亚·马尔克斯`。没有节日就省略第二行；窗口内无发言则不发；每天每群最多一次并持久化到 `runtime/morning_greeting_state.json`。节日和名句都在 `prompts/morning_greeting.json`，同日多条节日取列表第一条；农历节日表含 2027 年，跨年时补下一年。重启后不从日志补发。
 
 `WEB_SEARCH_PROVIDER` 默认 `deepseek`：使用 DeepSeek 原生服务端工具 `deepseek_web_search` 和 `deepseek_read_url`（读取群友消息里的链接，支持保留 `server_tool_calls` 跨轮追问）。联网搜索是否开启仍由原 `search_gate` 规则决定；思考模式按请求控制：**只有群友对机器人的指令明确要求「深度思考 / 深入分析 / 认真推敲」等含义时，本次 `deepseek_web_search` 才传 `thinking=enabled`（深度思考搜索），否则一律 `thinking=disabled`（普通搜索）**；否定说法（如「不用深度思考」）和关于深度思考的提问不会开启，`deepseek_read_url` 永远不开启思考。原生通道/搜索调用全部失败时自动回退旧的本地工具通道 AnySearch → Bing（`WEB_SEARCH_FALLBACK_ENABLED=false` 可关闭回退）。`WEB_SEARCH_PROVIDER=anysearch` 或 `bing` 可强制只用旧通道；AnySearch 匿名可试用，配置 `ANYSEARCH_API_KEY` 后每天 1000 次免费额度。
 

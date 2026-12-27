@@ -233,5 +233,6 @@ def test_actual_greeting_book_has_example_holiday():
     assert holiday.line.format(name="7姐") == (
         "今天是世界地球日，请7姐爱护地球"
     )
-    assert len(book.quotes) >= 10
+    assert len(book.quotes) == 50
+    assert len(set(book.quotes)) == 50
     assert all(quote.strip() for quote in book.quotes)
