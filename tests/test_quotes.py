@@ -623,10 +623,13 @@ def test_resolve_image_closes_on_viewer_capture_failure():
         pixels=main_pixels,
     )
     viewer_window = WindowInfo(2, 300, 100, 800, 600)
+    viewer_captures = 0
 
     def capture_by_window(window):
+        nonlocal viewer_captures
         if window.window_id == 1:
             return main_image
+        viewer_captures += 1
         raise RuntimeError("viewer capture failed")
 
     resolver, rec = make_deps(
@@ -640,6 +643,111 @@ def test_resolve_image_closes_on_viewer_capture_failure():
     assert resolver.resolve_image(
         "DustinQ", main_image, main_image.rows
     ) == ImageQuoteResult(True, None)
+    assert viewer_captures == VIEWER_RENDER_POLL_ATTEMPTS
+    assert rec.escapes == 1
+
+
+def test_resolve_image_retries_transient_viewer_capture_failure():
+    label = OcrRow("DustinQ：", 380, 340, 60, 20)
+    main_pixels = _paint(
+        _pixel_buffer(880, 640), BBox(450, 335, 30, 45), (20, 120, 200)
+    )
+    main_image = FakeImage(
+        [OcrRow("bot-test （2）", 300, 20, 100, 20), label],
+        size=(880, 640),
+        pixels=main_pixels,
+    )
+    rendered_viewer = FakeImage(
+        [],
+        size=(400, 300),
+        pixels=_paint(
+            _pixel_buffer(400, 300, fill=(255, 255, 255)),
+            BBox(100, 100, 80, 120),
+            (200, 30, 30),
+        ),
+    )
+    viewer_window = WindowInfo(2, 300, 100, 800, 600)
+    viewer_captures = 0
+
+    def capture_by_window(window):
+        nonlocal viewer_captures
+        if window.window_id == 1:
+            return main_image
+        viewer_captures += 1
+        if viewer_captures == 1:
+            raise RuntimeError("could not create image from window")
+        return rendered_viewer
+
+    resolver, rec = make_deps(
+        [],
+        [],
+        image_pixels=lambda image: image.pixels,
+        is_muted=lambda pixels, row: row == label,
+        find_viewer_window=lambda window, exclude_ids: viewer_window,
+        capture_window=capture_by_window,
+        encode_image_data_url=lambda image, **kwargs: (
+            "data:image/jpeg;base64,RETRIED"
+        ),
+    )
+    assert resolver.resolve_image(
+        "DustinQ", main_image, main_image.rows
+    ) == ImageQuoteResult(True, "data:image/jpeg;base64,RETRIED")
+    assert viewer_captures == 2
+    assert rec.escapes == 1
+
+
+def test_resolve_image_falls_back_to_screen_crop_when_viewer_capture_fails():
+    label = OcrRow("DustinQ：", 380, 340, 60, 20)
+    main_pixels = _paint(
+        _pixel_buffer(880, 640), BBox(450, 335, 30, 45), (20, 120, 200)
+    )
+    main_image = FakeImage(
+        [OcrRow("bot-test （2）", 300, 20, 100, 20), label],
+        size=(880, 640),
+        pixels=main_pixels,
+    )
+    viewer_window = WindowInfo(2, 300, 100, 800, 600)
+    screen_image = FakeImage(
+        [], size=(2880, 1800), pixels=_pixel_buffer(2880, 1800)
+    )
+    crops = []
+
+    def capture_by_window(window):
+        if window.window_id == 1:
+            return main_image
+        raise RuntimeError("could not create image from window")
+
+    def crop(image, x, y, w, h):
+        crops.append((x, y, w, h))
+        return FakeImage(
+            [],
+            size=(int(w), int(h)),
+            pixels=_paint(
+                _pixel_buffer(int(w), int(h), fill=(255, 255, 255)),
+                BBox(200, 300, 200, 200),
+                (200, 30, 30),
+            ),
+        )
+
+    resolver, rec = make_deps(
+        [],
+        [screen_image],
+        image_pixels=lambda image: image.pixels,
+        is_muted=lambda pixels, row: row == label,
+        find_viewer_window=lambda window, exclude_ids: viewer_window,
+        capture_window=capture_by_window,
+        crop_image=crop,
+        encode_image_data_url=lambda image, **kwargs: (
+            "data:image/jpeg;base64,SCREEN"
+        ),
+    )
+    assert resolver.resolve_image(
+        "DustinQ", main_image, main_image.rows
+    ) == ImageQuoteResult(True, "data:image/jpeg;base64,SCREEN")
+    assert crops == [
+        (600.0, 200.0, 1600.0, 1200.0),
+        (200.0, 300.0, 200.0, 200.0),
+    ]
     assert rec.escapes == 1
 
 

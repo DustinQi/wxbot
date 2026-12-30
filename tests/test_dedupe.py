@@ -1,5 +1,7 @@
+from dataclasses import replace
+
 from bridge.dedupe import MessageTracker, key_of
-from bridge.models import ParsedMessage
+from bridge.models import OcrRow, ParsedMessage, ParsedQuote
 
 
 def msg(sender, text, direction="in", y=0.0):
@@ -8,9 +10,22 @@ def msg(sender, text, direction="in", y=0.0):
     )
 
 
+def with_quote(message, sender="小齐哥", text="早安"):
+    label = OcrRow("%s：%s" % (sender, text), 762, 570, 240, 27)
+    quote = ParsedQuote(
+        sender=sender,
+        text=text,
+        truncated=False,
+        has_image_hint=False,
+        label_row=label,
+        rows=(label,),
+    )
+    return replace(message, quote=quote)
+
+
 def test_key_of_uses_normalized_text_and_direction():
-    assert key_of(msg("A", "hi")) == ("hi", "in")
-    assert key_of(msg("B", "@dq抱特 测试")) == ("@dq抱特测试", "in")
+    assert key_of(msg("A", "hi")) == ("hi", "in", "")
+    assert key_of(msg("B", "@dq抱特 测试")) == ("@dq抱特测试", "in", "")
 
 
 def test_first_observe_is_baseline():
@@ -79,3 +94,33 @@ def test_sender_jitter_does_not_requeue():
     assert t.observe(
         [msg("群成员", "@dq抱特 我刚才问了你什么")]
     ) == []
+
+
+def test_late_quote_requeues_message_once():
+    t = MessageTracker(mention_names=("小齐哥",))
+    t.observe([])
+    plain = msg("L", "你什么时候想起临刑前的雨？")
+    assert t.observe([plain]) == [plain]
+
+    quoted = with_quote(plain)
+    assert t.observe([quoted]) == [quoted]
+    assert t.observe([quoted]) == []
+
+
+def test_late_quote_of_another_member_does_not_requeue():
+    t = MessageTracker(mention_names=("小齐哥",))
+    t.observe([])
+    plain = msg("L", "这是别人的话")
+    assert t.observe([plain]) == [plain]
+    assert t.observe([with_quote(plain, "DustinQ", "别人的原话")]) == []
+
+
+def test_late_quote_does_not_requeue_text_mention():
+    t = MessageTracker(mention_names=("小齐哥",))
+    t.observe([])
+    mention = msg("L", "@小齐哥 看看这个")
+    assert t.observe([mention]) == [mention]
+
+    quoted = with_quote(mention)
+    assert key_of(quoted, ("小齐哥",)) == key_of(mention, ("小齐哥",))
+    assert t.observe([quoted]) == []

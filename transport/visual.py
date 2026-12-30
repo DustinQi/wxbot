@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import replace
 from typing import Any
 
 from bridge.actions import QuoteTarget
 from bridge.dedupe import MessageTracker
 from bridge.layout import (
+    INPUT_AREA_RATIO,
     PLACEHOLDER_SENDER,
     group_allowed,
     mentions_bot,
@@ -20,7 +21,7 @@ from bridge.layout import (
     sender_is_bot,
     sidebar_preview,
 )
-from bridge.models import OcrRow, ParsedQuote
+from bridge.models import OcrRow, ParsedMessage, ParsedQuote
 from config import Config
 from transport.base import Message, QuotedMessage
 
@@ -49,6 +50,7 @@ class VisualTransport:
         quote_row_checker: Callable[[Any], Callable[[OcrRow], bool]]
         | None = None,
         sender_resolver: Callable[[str, str], str] | None = None,
+        known_sender_names: Callable[[str], Sequence[str]] | None = None,
         crop_image: Callable[[Any, float, float, float, float], Any]
         | None = None,
         scale_image: Callable[[Any, float], Any] | None = None,
@@ -66,6 +68,7 @@ class VisualTransport:
         self._quote_resolver = quote_resolver
         self._quote_row_checker = quote_row_checker
         self._sender_resolver = sender_resolver
+        self._known_sender_names = known_sender_names
         self._crop_image = crop_image
         self._scale_image = scale_image
         self._current_group: str | None = None
@@ -153,6 +156,127 @@ class VisualTransport:
             bubble_h=message.h,
         )
 
+    def _recover_quotes(
+        self,
+        image: Any,
+        messages: list[ParsedMessage],
+        *,
+        group: str,
+        width: int,
+        height: int,
+        is_muted: Callable[[OcrRow], bool] | None,
+        known_sender_names: Sequence[str],
+    ) -> list[ParsedMessage]:
+        """Re-OCR the chat pane beneath new messages when a full-screen
+        OCR pass drops the light-grey quote card.
+
+        Vision sometimes returns the dark message bubble but none of the
+        quote lines below it. Cropping just the chat pane (and reusing the
+        parsed rows here) makes those lines visible to OCR without paying
+        for a second full-window pass on every poll.
+        """
+        if (
+            not messages
+            or self._crop_image is None
+            or is_muted is None
+            or not self._tracker.initialized
+        ):
+            return messages
+
+        config = self._config
+        candidates = [
+            index
+            for index, message in enumerate(messages)
+            if message.direction == "in"
+            and message.quote is None
+            and not self._tracker.is_seen(message)
+            and not mentions_bot(
+                message.text,
+                config.bot_nickname,
+                config.bot_nickname_aliases,
+            )
+        ]
+        if not candidates:
+            return messages
+
+        chat_left = width * config.chat_pane_x_ratio
+        input_top = height * INPUT_AREA_RATIO
+        for index in reversed(candidates[-3:]):
+            message = messages[index]
+            next_top = (
+                messages[index + 1].y
+                if index + 1 < len(messages)
+                else input_top
+            )
+            y0 = max(0.0, message.y - 2.0)
+            y1 = min(input_top, next_top - 1.0)
+            if y1 - y0 < 8:
+                continue
+            try:
+                cropped = self._crop_image(
+                    image,
+                    chat_left,
+                    y0,
+                    width - chat_left,
+                    y1 - y0,
+                )
+                crop_rows = self._ocr(cropped)
+            except Exception:
+                self._logger.exception("quote crop OCR failed")
+                continue
+            if not crop_rows:
+                continue
+
+            translated = [
+                replace(
+                    row,
+                    x=row.x + chat_left,
+                    y=row.y + y0,
+                )
+                for row in crop_rows
+            ]
+            try:
+                recovered = parse_messages(
+                    translated,
+                    width,
+                    height,
+                    group,
+                    config.chat_pane_x_ratio,
+                    is_muted=is_muted,
+                    known_sender_names=known_sender_names,
+                )
+            except Exception:
+                self._logger.exception("quote crop parse failed")
+                continue
+
+            expected = normalize_text(message.text)
+            for candidate in recovered:
+                if candidate.quote is None:
+                    continue
+                observed = normalize_text(candidate.text)
+                if expected not in observed and observed not in expected:
+                    continue
+                targets_bot = self._quote_targets_bot(
+                    group, candidate.quote
+                )
+                if targets_bot:
+                    # The next full OCR pass may still miss the quote and
+                    # return the plain message. Remember that variant too,
+                    # otherwise the crop would run again every poll.
+                    self._tracker.remember_seen(message)
+                messages[index] = replace(
+                    message, quote=candidate.quote
+                )
+                self._logger.info(
+                    "recovered quote sender=%s for message at y=%.0f "
+                    "bot=%s",
+                    candidate.quote.sender,
+                    message.y,
+                    targets_bot,
+                )
+                return messages
+        return messages
+
     def _maybe_focus(self) -> None:
         if self._focus_chat is None or self._saw_allowed_group:
             return
@@ -190,7 +314,9 @@ class VisualTransport:
             return "scroll"
         return None
 
-    def poll(self) -> list[Message] | None:
+    def poll(
+        self, *, allow_refresh: bool = True
+    ) -> list[Message] | None:
         image = self._capture()
         if image is None:
             self._logger.warning("capture returned no image")
@@ -220,6 +346,15 @@ class VisualTransport:
             return None
         self._saw_allowed_group = True
 
+        known_sender_names: Sequence[str] = ()
+        if self._known_sender_names is not None:
+            try:
+                known_sender_names = self._known_sender_names(title)
+            except Exception:
+                self._logger.exception(
+                    "known sender names provider failed"
+                )
+
         group_changed = (
             self._current_group is not None
             and self._current_group != title
@@ -236,7 +371,18 @@ class VisualTransport:
             title,
             config.chat_pane_x_ratio,
             is_muted=is_muted,
+            known_sender_names=known_sender_names,
         )
+        if self._tracker.initialized:
+            messages = self._recover_quotes(
+                image,
+                messages,
+                group=title,
+                width=width,
+                height=height,
+                is_muted=is_muted,
+                known_sender_names=known_sender_names,
+            )
         has_actionable_mention = any(
             message.direction == "in"
             and not self._tracker.is_seen(message)
@@ -251,7 +397,8 @@ class VisualTransport:
             for message in messages
         )
         if (
-            self._refresh_chat is not None
+            allow_refresh
+            and self._refresh_chat is not None
             and not has_actionable_mention
         ):
             preview = sidebar_preview(

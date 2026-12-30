@@ -25,6 +25,469 @@
 - 复现：2026-12-23 问 `@小齐哥 明天（12-24）火箭打76人几点/谁赢`，对比直接调用
   `web_search("2026-12-24 NBA 火箭 76人 赛程")` 的返回结果。
 
+## 最新更新（2026-12-30 13:35：System Events 授权状态检查 + 心跳提醒）
+
+- 背景：13:18 GIF drag 触发 macOS「python3.11 想要控制 System Events」
+  TCC 授权窗，没人点就挡住了屏幕 5 分钟；13:22 用户点允许后 TCC.db 写入
+  `kTCCServiceAppleEvents /Library/Frameworks/Python.framework/Versions/
+  3.11/bin/python3.11 -> com.apple.systemevents`，`auth_value=2`，
+  权限持久化（重启 wxbot/VM 都在）。
+- 新增 `core/tcc_permissions.py::system_events_authorized(db_path=None,
+  executable=None)`：只读打开 `~/Library/Application Support/com.apple.TCC/
+  TCC.db`，查 AppleEvents + com.apple.systemevents + client=realpath(
+  sys.executable)，auth_value==2 为 True；无记录/denied 为 False；
+  数据库读不了返回 None。**只读、不触发权限弹窗**。
+- `tools/guest_health.py` payload 新增 `system_events_authorized` 字段。
+- `deploy/heartbeat.py`：`check_guest` 把 payload 带出来，`heartbeat.json`
+  加同名字段。ok 且 auth is False 时写 WARN 日志并发一条宿主系统通知
+  （title「wxbot 授权提醒」，提示去 系统设置 → 隐私与安全性 → 自动化
+  给 Python 开 System Events）。每小时最多提醒一次
+  (`runtime/auth_reminder_last`)，恢复授权后清掉标记；VM/wxbot 重启后
+  心跳照样会在 5 分钟内检查并提醒。
+- `app.main` 启动时也查一次：missing 时 `logger.warning("System Events
+  automation authorization missing; ...")` 写进 bot.log。
+- 测试：新增 `tests/test_tcc_permissions.py` 4 个；宿主/guest
+  **737 passed, 2 skipped**。实测 guest_health
+  `system_events_authorized: true`，heartbeat.json 同样字段 true；
+  13:35:00 重启 PID 6044。
+
+## 最新更新（2026-12-30 13:30：复合请求「写检讨 + 配表情」发图后也文字回复）
+
+- 13:17:42 DustinQ「你把H姐惹生气了，写一篇100字以上检讨，再配一个撒娇表情」。
+  13:18:01 LLM intent 判 `query=撒娇 sticker=True`；随后
+  `local meme sent ... caption=白猫娘...撒娇`、`image reply ... elapsed=15.82s`，
+  但 image 分支直接 `continue`，`chat.handle_group_message` 没被调用 →
+  图发了（剪贴板回退），**检讨文字没写**。
+- 插曲：GIF drag 里 `_set_frontmost_process("Finder")` 的 osascript
+  System Events 触发 TCC 弹窗（python3.11 想要控制 System Events）→
+  13:18:12 `GIF drag: could not focus Finder` 超时 → 回退剪贴板发图成功；
+  弹窗一直挡着屏幕到 13:22（期间新消息不可见），人工点「允许」+
+  `activate_wechat` + `scroll_chat_to_bottom` 后 13:23:27 恢复日志。
+- 修复：`ImageRequest` 新增 `also_text: bool = False`；`image_intent` 的
+  prompt 增加 `also_text` 字段（“写检讨 / 解释 / 回答 + 配表情”→ true）。
+  `infer_image_request` 透传。`runtime.tick` 发图成功后若 `also_text` 为
+  True：不再 `continue`，跳过 mood 软规则闸门，继续走
+  `chat.handle_group_message` 并把文字回复发出去；日志加
+  `image request also asks for text; replying text too`。
+- 测试：新增 `test_infer_image_request_carries_also_text_flag`、
+  `test_runtime_image_intent_also_text_replies_text_after_image`；
+  宿主/guest **733 passed, 2 skipped**。真模型验证原话 →
+  `ImageRequest(query='撒娇', sticker=True, also_text=True)`。
+- 部署：已同步 guest，13:24:57 kickstart 重启为 PID 5761；`guest_health`
+  ok=true。待用户再发一次复合请求复测。
+
+## 最新更新（2026-12-29 15:00：发图意图判定 + LLM 自动提取表情关键词）
+
+- 现象：14:37–14:39 DustinQ 说「这种时候你应该配一个色色的表情」「重新发个
+  表情，要色色的」「再去找，找不到去网上搜」；`parse_image_request` 对
+  三句都返回 None，没进 `_try_send_image`，本地图库/在线图搜都没有搜，
+  只走了 DeepSeek 文本回复（14:39 有一次 deepseek_web_search，是网页
+  搜索不是图搜）。
+- 改动：新增 `core/image_intent.py` 的 `infer_image_request(text, client)`：
+  - 先做便宜预筛（含 表情/梗图/照片/图片/相片/图 才考虑）；
+  - 调 DeepSeek 输出 JSON `{"intent":"send_image"|"none","query":"...",
+    "sticker":true|false}`；只认 send_image 且 query 非空；
+  - query 截到 12 字、去掉模型可能回显的「表情包/表情/图片」尾巴；
+    空 query（“发个表情吧”）→ None，沿用原文本回复；
+  - 严格 `parse_image_request` 仍是 fast path（命中就不额外调模型）。
+  - `BotRuntime` 新增可选 `image_intent`；tick 在严格解析为 None 且
+    image_search/local_memes 存在时调它，命中后照旧走 `_try_send_image`
+    （本地图库 → 在线图搜）。`bridge/monitor.py` / `app.build_monitor`
+    注入 `infer_image_request(text, client, logger=logger)`。
+  - 新增 `tests/test_image_intent.py`（7 个）和
+    `test_runtime_uses_image_intent_when_strict_parser_misses`。
+- 实测：真模型对「这种时候你应该配一个色色的表情」「…重新发个表情，
+  要色色的」都判成 ImageRequest(query='色色', sticker=True)；对
+  「这张图片你看不到吗？」「这香肠看着就好吃」返回 None。
+- 宿主/guest 均 **731 passed, 2 skipped**。已同步 guest，14:55:10
+  kickstart 重启为 PID 2885，`guest_health` ok=true。
+- 已知：没有图片类词的上下文跟进句（如「再去找，找不到去网上搜」）
+  仍判不出（当前只传单句，不带上下文）。
+
+## 最新更新（2026-12-29 12:25：本地表情 mood 抽签概率 0.2 → 0.4）
+
+- 按用户要求，guest `.env` 新增 `IMAGE_SOFT_LOCAL_PROBABILITY=0.4`（原来未设置，
+  走代码默认 0.2；之前备份在 `/tmp/wxbot.env.bak-20261229-1230`）。
+- 12:23:22 `launchctl kickstart -k gui/501/com.wxbot` 重启为 PID 2596；
+  `load_config` 确认 `image_soft_local_probability = 0.4`，`guest_health` ok=true。
+- 仅影响 `consider_local` 的 mood 软规则本地图库抽签：mood 命中后 20% → 40%；
+  线上的显式发图请求和本地图库命中逻辑不变。
+
+## 最新更新（2026-12-29 12:15：修复带表情回复找不到发送按钮）
+
+- 现象：11:54:40 DustinQ `@小齐哥 你怎么直发微信自带的表情啊，还会发别的
+  表情吗？`；bot 已生成 67 字回复（含 😏 [吃瓜] [翻白眼]），但 11:54:50
+  `send failure evidence ... reason=send_button_not_found ocr_rows=34` →
+  `send button not found; cleared draft`，随后 `quote card remained after
+  failed-send cleanup` / `failed-send draft cleanup incomplete; not retrying`
+  → `send chunk=1/1 ok=False` → 没回复。
+- 根因 1：失败现场 PNG 的 34 行整窗 OCR 里根本没有「发送」文字行（Vision
+  偶发漏掉白字绿按钮），而 `find_send_button` 只认 OCR 行。对同一张图裁
+  右下输入区再 OCR 就能以 confidence=1.0 认出「发送」（约
+  1640,1201,64x26）；整窗 3 次重试都 miss 后，草稿被清、候选回复丢失。
+- 根因 2：native quote 发送失败后 `_clear_quote_card` 用
+  `quote_card_close_point`（row.x+row.w+40）点关闭 X 也点不中（该帧 OCR
+  row 宽 633，点在 949,687；实际 X 约 921,694），导致 `quoted=True` 时
+  cleanup 失败、阻断第二次 attempt。
+- 修复（`bridge/actions.py` / `app.py`）：新增
+  `find_send_button_by_region_ocr(image, input_top, min_x)`：整窗
+  `find_send_button` 没找到时，裁出右下输入区再 `recognize`，把局部
+  OCR 行的坐标平移回整窗。`ActionDeps` 新增可选
+  `ocr_send_button_region`，`_send_prepared` 与 `send_image` 的按钮查找
+  都接上该 fallback；`build_sender` 注入该函数。原有 FakeDeps 测试不受
+  影响（可选字段默认 None）。新增
+  `test_sender_uses_region_ocr_fallback_when_full_ocr_misses_button` 与
+  `test_find_send_button_by_region_ocr_translates_local_coords`。
+- 验证：对 11:54 失败现场原图实测局部 OCR 找到
+  `OcrRow('发送', 1640.66, 1200.8, 63.88, 26.0, confidence=1.0)`；宿主
+  与 guest 均 **723 passed, 2 skipped**。12:12:43 kickstart 重启为
+  PID 2409，`guest_health` ok=true group=今年一起发大财。
+- 待复测：群里再 @ 小齐哥 一条会让它发 emoji 回复的消息。
+
+## 最新更新（2026-12-29 12:05：修复引用图片 viewer 首帧抓取失败）
+
+- 现象：11:52:07 DustinQ 引用「本群最穷自行车修理工」的图片并
+  `@小齐哥 这张图片你看不到吗？`；日志 `quote image resolution failed`，
+  异常为 `bridge.capture.CaptureError: screencapture failed: could not create
+  image from window`（viewer 窗口 82），随后 `quote resolved kind=image
+  sender=本群最穷自行车修理工 image=False`，模型只收到「引用图片读取失败」占位。
+- 根因：点击引用缩略图后 viewer 窗口已被 `find_viewer_window` 找到，但
+  `QuoteResolver._wait_for_rendered_viewer` 的第一次 `screencapture -l 82`
+  就抛了 `CaptureError`，异常直接冒泡到 `resolve_image` 的 except，
+  没有走已有的 16 次轮询重试（此前只重试「能截到窗口但全透明/空白」的情况）。
+  窗口刚出现时 WindowServer 可能还没给 backing store，属于短暂不可截。
+- 修复（`bridge/quotes.py`）：
+  - `_wait_for_rendered_viewer` 每次 `deps.capture_window(viewer)` 的异常都
+    捕获后继续轮询（0.25s × 16 次），不再因一次瞬时失败整次放弃；
+  - 16 次窗口捕获都失败时，用 `deps.capture_screen()` 全屏截图按
+    `viewer` 的 bounds（按 image 像素/屏幕点比例缩放）裁剪，再走
+    `_viewer_content` 判定渲染内容，作为兜底；
+  - 日志 warning：`image viewer capture failed N/16 times: ...`。
+- 测试：新增 `test_resolve_image_retries_transient_viewer_capture_failure`、
+  `test_resolve_image_falls_back_to_screen_crop_when_viewer_capture_fails`，
+  原 `test_resolve_image_closes_on_viewer_capture_failure` 断言会重试满 16 次。
+  宿主与 guest 均 **721 passed, 2 skipped**。
+- 部署：改动已同步 guest，12:02:28 `launchctl kickstart -k gui/501/com.wxbot`
+  重启为 PID 2218，`guest_health` ok=true group=今年一起发大财 rows=32。
+  待群友再引用图片实机复测（关注 `quote image captured` / `image=True`）。
+- 附带清理：11:54:40 DustinQ 的另一条 @ 消息因发送时找不到发送按钮失败
+  （`send button not found`），失败清理后 input 里残留引用卡；手工点掉
+  卡片并 kickstart 已恢复。`quote_card_close_point` 用 row 右缘 +40px
+  的偏移似乎偏了（实测点在 X 右边约 20pt），本次未改该常数。
+
+## 最新更新（2026-12-28 22:05：发送“好厉害”表情包并补齐发送失败防护）
+
+- 21:50 按用户要求通过机器人 `Sender.send_image` 的 GIF Finder 拖拽通道
+  发送本地图库 `baise-maoniang/memes/happy/36_guzhang.gif`（白猫娘鼓掌，
+  标注「好厉害」）到正式群；截图确认右侧出现动画表情气泡，群友回
+  「还会发表情包了啊」。
+- 发送失败防护：
+  - `BotRuntime` 在发送 chunk 前的状态检查改用
+    `transport.poll(allow_refresh=False)`（`VisualTransport.poll` 新增
+    keyword，默认 `True`，其他轮询保持原行为），不再在发送瞬间因 sidebar
+    stale 误判触发滚屏/切群刷新。
+  - `Sender.send_text` 用 `SendAttemptResult` 标记失败阶段。3 次找不到
+    「发送」按钮（尚未点击发送）时，先保存失败现场，清掉输入文字和引用
+    卡片（点击引用卡片的 X，最多 2 次），再安全重试一次。已经点击过
+    发送按钮但 OCR 验证失败的会清理状态但不整段重发，避免重复发送。
+  - `app.build_sender` 注入 `save_failure_evidence`：失败时把当前截图
+    经 `save_debug_capture` 存到 `CAPTURE_DIR`，并在同名 `.json` 写入
+    `reason`、`reply`、宽高和完整 `ocr_rows`；同时清理旧 capture 并写 log。
+  - 顺带修复最小化窗口：`AXMainWindow` 在窗口最小化时为空，旧
+    `set_minimized(..., False)` 无效；`bridge.window.set_minimized` 现在
+    fallback 到 `AXWindows`。本机 live-test 最小化后可以恢复，health ok。
+- 验证：`719 passed, 2 skipped`。22:03:47 重启，PID 5378；重启后
+  `guest_health` ok=true，group=今年一起发大财，无 OCR no rows 报错。
+
+## 最新更新（2026-12-28 21:34：补发 21:22 被发送失败漏掉的回复）
+
+- 21:22 群友 1.5 的小黄车 `@小齐哥 没拉美超声刀和美版超声刀什么区别`，
+  bot 4.49s 生成 173 字回复后，在发第一条 chunk 前的
+  `transport.poll()` 触发了一次 `chat pane stale; refreshing`；随后
+  `send button not found; cleared draft`，`send chunk 1/1 ok=False`。
+  这是当日重启后唯一的 @ 请求，因此看起来“最近消息没回复”；进程
+  仍在轮询（CPU time 持续增长，health ok）。
+- 排查时发现两个 macOS 模态框（“应用程序 (null)”/“访达”没有权限打开
+  `cry_anim_240.gif`）挡住了窗口；已点击“好”关掉，界面恢复。
+- 补发：暂停 bot → 确认仍在正式群、输入框里还挂着对原消息的引用卡片 →
+  从系统剪贴板取回原文（**173 字**，与日志 reply_chars=173 完全一致）→
+  粘贴到输入框 → OCR 找到发送按钮并点击。21:34 截图确认绿色回复气泡
+  已发出，下方引用原消息；未重新调用 DeepSeek。之后 `kill -CONT`
+  恢复，PID 仍 4503，health ok=true（rows=35）。
+- 原始回复仍留在剪贴板；此次未改代码（22:05 已补上发送失败防护）。
+
+## 最新更新（2026-12-28 18:14：新增 23:30 晚安问候）
+
+- 按用户要求新增晚安问候：本地时间 **23:30:00 ≤ t < 00:00:00**
+  期间，对每个群遇到的**第一位非 @机器人、昵称可 @ 的群友**发言引用回复
+  （跳过 @机器人消息，不占首个发言人名额）。文本三行：
+  `小齐哥向{画像常用称呼}道晚安～`、随机马尔克斯名句
+  `“…”——加西亚·马尔克斯`、`{画像常用称呼}早点睡吧，别熬夜了～`。
+  **不检测节日**（不调用 GreetingBook.holiday_for），复用
+  `prompts/morning_greeting.json` 的 50 条 quotes。
+- 新文件 `core/goodnight_greeting.py`：`GoodnightGreetingGate.consider()`
+  按群、按自然日 state claim 一次（状态
+  `runtime/goodnight_greeting_state.json`），`record_result` 记录 sent/failed；
+  与早安相同，发前 claim，失败不重试，不读日志补发；未知占位 sender 跳过；
+  画像称呼用 `profile_store.preferred_name`。`BotRuntime` 新增
+  `goodnight_greeting`，`_ingest()` 在非 @ 过滤前调用
+  `_maybe_send_goodnight_greeting`；`MonitorDeps` 传递。
+- 配置：`GOODNIGHT_GREETING_ENABLED`（默认 false，宿主/guest `.env`
+  已设 true）、`GOODNIGHT_GREETING_STATE_FILE`（默认
+  `runtime/goodnight_greeting_state.json`）；`app.build_monitor` 只要
+  早安或晚安任一启用就加载 greeting book（quote 池），再按开关构造 gate。
+- 测试：新增 `tests/test_goodnight_greeting.py`（23:29:59/23:30:00/
+  23:59:59/00:00:00 边界、三行格式且 4/22 不插入节日行、@机器人 不占位、
+  未知 sender 跳过、每群每天一次跨重启、画像称呼）及 runtime/配置/app
+  接线用例；宿主 + guest **712 passed, 2 skipped**。
+- 18:14:57 重启，PID **4503**，health `ok=true`（group=今年一起发大财）。
+  备份 `/tmp/wxbot_pre_goodnight_20261228-1815.tar.gz`（guest；新文件
+  当时还不存在，所以只包含改动前的已有文件）。
+
+## 最新更新（2026-12-28 15:44：软规则软表情增加 tag 情绪触发层）
+
+- 按用户选定的 1+2：保留原 4 条高置信关键词规则，增加按本地图库
+  `tag` 的「情绪触发」层。来源是 `runtime/meme_library/library.json`
+  的 caption/keywords/tag 统计（482 条、1583 个关键词 token、1108 个
+  不同词；已人工去掉大肥鱼/鲸鱼等包名、描述性词和太泛的你好/好的）。
+  新增 6 组共 **157 个触发词** 写入 `prompts/image_rules.json` 的
+  `mood_triggers`：happy 24、sad 30、angry 25、confused 27、shy 19、
+  daily 32；两两无重复。例如 开心→happy、委屈→sad、气鼓鼓→angry、
+  问号→confused、害羞→shy、困了/晚安→daily。
+- 优先级：先按原 4 条强关键词规则 `_match_rule`，没命中才走 mood
+  触发（`_match_mood`）；同一轮只做一次 20% 抽签。mood 匹配有独立的
+  否定词过滤（额外含单字「不」「没」），例如「不开心」会被 happy
+  跳过，而 sad 词表里的「不开心」可命中。命中后候选带
+  `tag=<tag>`、`query=""`，runtime 调 `_try_send_local_image(..., tag=tag)`，
+  用 `LocalMemeLibrary.pick("", tag=tag)` 从该 tag **全部图片**里随机
+  一张（修了 tag-only 只会取列表前 3 张的问题），成功后仍不
+  `mark_sent`、不发文字、0 token。mood 触发不参与在线 `consider`。
+- 文件/测试变更：`core/image_rules.py` 新增 `MoodTrigger`、
+  `load_mood_triggers()`、`_MOOD_NEGATION_RE`、`_match_mood()`；
+  `ImageRuleCandidate` 增加 `tag` 字段；`app.build_monitor` 构造 gate
+  时注入 mood triggers。新增 mood 正则/优先级/否定/20% 概率/tag pick/
+  runtime 路由等测试。宿主与 guest **702 passed, 2 skipped**。
+- 15:44:56 重启为 PID **4234**，health `ok=true`（group=今年一起发大财），
+  加载 482 条本地库。备份
+  `/tmp/wxbot_pre_mood_triggers_20261228-1544.tar.gz`（guest）。
+
+## 最新更新（2026-12-28 15:30：软规则本地表情只概率 20%，冷却/额度只管在线）
+
+- 用户确认：**本地图库只受 20% 概率约束**，不需要冷却/每日额度/同规则
+  冷却；这些限制只用于**在线图库**；本地的 20% 没抽中、未命中或发送失败
+  后才进入原来的在线闸门。本地成功发图后只发图，不再生成文字回复。
+- 实现：新增 `IMAGE_SOFT_LOCAL_PROBABILITY`（config 默认 **0.2**，
+  `.env.example` 同步）。`ImageRuleGate.consider_local(text)` 只做关键词
+  匹配 + 20% 随机抽签，不读不写 `image_rule_state`，也不看冷却和每日
+  30 张额度。`BotRuntime.tick()` 先调它；抽中后调 `_try_send_local_image`
+  成功即 `continue`（不 `mark_sent`、不发文字，0 LLM token）。
+- 本地没成功（抽签未中/本地 miss/send 失败）才调用原来的
+  `ImageRuleGate.consider(group,text)`：原四规则概率 35%/35%/10%/10%、
+  全群 300s 冷却、每群每天 30 张、同规则 600s 冷却全部保留；成功后照旧
+  `mark_sent`。新增 `_try_send_online_image()` 专门跑在线侧，保证本地失败
+  后不会重复试本地；明确要图的 `_try_send_image()` 仍是先本地再在线、不走
+  20% 抽签。
+- 测试：新增本地 20% 概率边界、本地抽签忽略在线冷却/额度、本地成功不走
+  `mark_sent`、本地 miss 才进入在线 gate 等用例；宿主与 guest
+  **697 passed, 2 skipped**。15:30:55 重启加载，PID **4142**，health
+  `ok=true`（group=今年一起发大财），日志本地库仍加载 482 条。
+  备份 `/tmp/wxbot_pre_soft_local20_20261228-1528.tar.gz`（guest，8 个文件）。
+
+## 最新更新（2026-12-28 14:05：本地 dsh-meme 图库优先 + 在线搜图兜底上线）
+
+- 用户通过 DSH 的 dsh-meme 插件启用了 8 个图库共 **482 张**：大肥鱼 24、
+  大肥鱼·学图 31、DeepSeek酱语录 128、女仆表情包 47、GPT生大肥鱼 18、
+  NEKO 61、蓝色大肥鱼动态表情包 157、鱼·Q版 16；其中 222 张 GIF、
+  128 张 WebP、132 张静态 JPG/PNG。
+- 新增 `core/meme_library.py` 的 `LocalMemeLibrary`：读取导出快照的
+  `library.json`，按 caption / keywords / tag（含 dsh-meme 的中文情绪词）
+  / pack 名 / 文件名打分检索；`pick` 从 top3 里随机选一张以增加变化；
+  `path` 跳出快照目录或文件缺失的条目直接丢弃；快照不存在时返回空库而
+  不报错。
+- 新增 `tools/export_dsh_meme_library.py`（宿主机运行）：读
+  `~/.dsh/dsh-expression.json` 的 `enabledPacks`，从 dsh-meme 包内置的
+  `memes/` 和 `~/.dsh/meme-packs/` 的 `index.db` 导出，复制图片到
+  `files/<pack>/...` 并写 `library.json`。当前快照已导出到宿主
+  `runtime/meme_library` 并整包同步到 guest（218MB，482 条）。以后在
+  DSH 里增删/改图库后，重跑导出并再次同步即可。
+- 运行链路：`config.py` 新增 `LOCAL_MEME_ENABLED`（默认 false）、
+  `LOCAL_MEME_LIBRARY_DIR`（默认 `runtime/meme_library`）；app 构造
+  `LocalMemeLibrary` 经 `MonitorDeps` 传给 `BotRuntime`。`BotRuntime`
+  新增 `local_memes`：`_try_send_image()` 先调 `_try_send_local_image()`，
+  本地命中用 `Sender.send_image` 发绝对路径；未命中（或发送失败）才
+  走原来的 `ImageSearchService.prepare()` 在线搜图。明确要图和软规则两条
+  入口都改成「有在线或本地任一来源即可」。本地命中不发文字、不占软规则
+  额度；软规则成功仍由 `mark_sent` 计额度。guest 与宿主 `.env` 均已设
+  `LOCAL_MEME_ENABLED=true`；`.env.example` 默认值仍为 false。
+- 测试：新增 `tests/test_meme_library.py`、`tests/test_export_dsh_meme_library.py`
+  以及 runtime 本地命中/本地未命中回退在线/无在线时本地可用/软规则本地优先
+  等回归；宿主与 guest 均 **690 passed, 2 skipped**。
+- bot-test 实测（2026-12-28 14:04，未向正式群发测试消息）：暂停旧 PID
+  2325，用 `app.focus_chat("bot-test")` 切群并 OCR 确认标题为 bot-test；
+  `build_monitor` 日志 `local meme library loaded count=482`。
+  `_try_send_image(ImageRequest(query="无语"))` 本地选中
+  `deepseek-chan/memes/angry/036.webp`，日志 `local meme sent group=bot-test
+  pack=deepseek-chan tag=angry …`，截图确认发出。随后直接 `send_image`
+  测试 `baise-maoniang/memes/sad/20_wuyu.gif`（GIF）和
+  `deepseek-chan/memes/angry/036.webp`（WebP）均 `SEND_OK True`，截图确认
+  图片气泡出现。当时只确认了气泡；**14:20 逐帧检查确认 GIF 被微信转成了静态首帧，见下条**。测试后
+  切回正式群并重启（先 kill 旧 STOP 进程），14:05:17 PID **3069**，
+  health `ok=true`（group=今年一起发大财 rows=33），日志显示本地库加载。
+  备份 `/tmp/wxbot_pre_local_meme_20261228-1403.tar.gz`（guest，代码+测试）。
+
+## 最新更新（2026-12-28 15:06：GIF 改走 Finder 拖拽，动图恢复）
+
+- 按已验证的拖拽方案接入代码：`ActionDeps` 增加可选 `drag_file`，
+  `Sender.send_image()` 遇到 `.gif` 先调用它；成功返回 True，失败/异常
+  回退原来的剪贴板路径（静态图仍走剪贴板，不受影响）。
+  `app.drag_file_to_chat()`：`/usr/bin/open -R` 在 Finder 选中文件 →
+  `osascript` 用 System Events 把 Finder 置前 → 全屏截图 OCR 找文件名
+  标签中心 → 用 CGEvent 40 步拖到 WeChat 输入区 → 置前 WeChat、OCR 找
+  「发送」按钮并点击。`app.build_sender()` 已注入该回调。
+- 测试：`tests/test_actions.py` 新增 GIF 走 drag、drag 失败回退剪贴板、
+  静态图不走 drag；`tests/test_app.py` 验证 build_sender 注入 drag_file。
+  宿主与 guest **694 passed, 2 skipped**。
+- 实机验证（只发 bot-test）：暂停 PID 3989 → 切 bot-test → 用
+  `Sender.send_image(240×240 / 8 帧 / 42,923 字节的 cry_anim_240.gif)`
+  调用新路径，日志 `GIF drag start` / `GIF drag sent`，返回 True；连拍
+  5 张，GIF 区域像素连续变化，截图可见闭眼/笑眼不同帧；左侧会话预览
+  为 `[动画表情]`。随后切回正式群并 `kill -CONT`，未重启，PID 仍 **3989**，
+  15:06 health `ok=true`（group=今年一起发大财）。
+- 备份 `/tmp/wxbot_pre_gif_drag_20261228-1510.tar.gz`（guest，4 个改动
+  文件）。权限说明：此前已给 `sshd-keygen-wrapper` 允许控制 Finder；本轮用
+  `/usr/bin/osascript` 调 System Events 切换前台，`TCC.db` 里已有
+  `/usr/bin/osascript` 的 AppleEvents 授权，本轮没有新的权限提示。
+
+## 最新更新（2026-12-28 14:57：确认 Finder 拖拽 GIF 可发真动画）
+
+- 用户提示：直接把 GIF 文件拖进微信窗口发送会动，不需要先加入自定义表情。
+  按此实测成功：暂停 PID 3598，在 guest 用 `open -R` 打开 Finder 并选中
+  `runtime/meme_library/test_assets/cry_anim_240.gif`（240×240、8 帧、
+  42,923 字节）；切到 bot-test；用 CGEvent 从 Finder 文件图标
+  （屏幕点约 472,262）分 40 步拖到微信输入区（852,668），松开后输入框
+  出现图片预览和「发送」按钮；点击发送（1110.69,735.92）。微信侧栏
+  会话预览显示 `[动画表情]`。
+- 连续 5 张截图（间隔 0.5s）在 GIF 区域有明显像素变化；把其中 3 张裁剪
+  并排可看到小鲸鱼闭眼→睁眼/嘴形的不同帧，确认动画保留（不只是气泡）。
+  因此“只能走自定义表情”的上一条推测不完整：**Finder 拖文件进聊天框**
+  是一条可用的独立通路，Windows/手机的自定义表情添加流程不需要。
+- 当前 wxbot 代码仍是剪贴板插入（静态首帧），尚未接入拖拽；本轮只验证
+  自动化拖拽方法可行，未改代码。后续可给 `Sender.send_image()` 增加
+  GIF → Finder 拖拽、静态图保持剪贴板的路径（拖拽失败可回旧路径）。
+- 为让 Finder 窗口可见/取选中文件，guest macOS 弹了“sshd-keygen-wrapper
+  想要控制访达”的自动化权限提示并已允许；没有改微信设置。测试只用
+  bot-test，之后切回正式群并 `kill -CONT` 恢复（未重启，PID 仍 **3598**），
+  14:57 health `ok=true`，群为今年一起发大财。
+
+## 最新更新（2026-12-28 14:20：确认微信图片通道 GIF 只发首帧）
+
+- 用户反馈 bot-test 里收到的图都不是动图。逐帧验证：用 1.19MB / 59 帧和
+  75KB / 8 帧两种 GIF 测试，发送后间隔 0.5 秒连拍 5 张截图，逐像素差异
+  只有输入光标闪烁，聊天图片区域没有帧变化。微信输入临时目录
+  `.../xwechat_files/.../temp/InputTemp/` 里新生成的文件是 PNG（240×240 或
+  480×480），不是 GIF。
+- 试过的剪贴板写法：① 原 `NSImage` + `writeObjects_`（pasteboard 类型只有
+  public.tiff）；② `NSPasteboardItem` 同时写 `com.compuserve.gif`、
+  `public.gif` 和 `public.tiff`（输入框能显示预览、能点发送，但发出仍是静态
+  首帧）；③ 只写 `com.compuserve.gif/public.gif`（系统仍附带 tiff 表示）；
+  ④ `NSURL` 文件 URL 单独或与 item 一起写（输入框没有预览，未发出）。
+  结论：不是 GIF 体积或帧数问题，微信 4.2.1 的「普通图片消息」通道会把
+  GIF 变成 PNG 首帧。当时推测要真行动图只能走自定义表情；14:57 已发现
+  Finder 直接拖 GIF 到聊天框发送也能保留动画，详见上方最新记录。
+  当前 wxbot 的 `Sender.send_image()`（剪贴板贴图→点发送）仍未接入。
+  这轮只做了排查和测试，没有改代码；所以线上仍按原逻辑把 GIF 发成静态图。
+- 测试仅用 bot-test（正式群未发测试消息）。为排查曾在本机临时打开微信的
+  表情面板和设置窗口，未改任何设置；测试中临时 pause 的旧进程后，14:20:29
+  重启为 PID **3598**，health `ok=true`（group=今年一起发大财），期间正式群
+  没有新消息遗漏。上一条 14:05 记录中「GIF 能发成图片气泡」的表述已更正：
+  气泡能发，但不是动图。
+
+## 最新更新（2026-12-28 09:27：按用户要求补发两条漏掉的引用回复）
+
+- 用户说「补发」后，临时 `kill -STOP` PID 2166 暂停轮询，向上滚动找到
+  L 在 09:10 的引用消息（当时屏幕 y≈189），用 ChatService 按原引用上下文
+  生成后，通过 `Sender.send_text(..., QuoteTarget)` 发出并引用 L 原消息：
+  `想起来的时候大概都是喝多了、睡不着又不想写东西的时候。L总大清早跟我玩
+  这套，今天这是不打算干活了？[奸笑]`。`SEND_OK True`，截图确认绿色气泡
+  及引用卡「L：你什么时候想起临刑前的雨？」。
+- 滚回底部后又发现 **目标90斤** 在 09:17 发的「你抄的你大号的内容吧」也
+  引用了同一条早安，日志同样只有正文没 quote（同一个 OCR 漏引用 bug）。
+  现场 OCR 复核该引用卡为 muted=True 且 parse 成功。已再补一条并引用原消息：
+  `抄？我跟大号从小一起长大的，张嘴就一路货色，这能怪我？😏 你硬要说我抄，
+  那我抄的也是他那点墨水，别的他可抄不走。` 截图确认引用卡
+  「目标90斤：你抄的你大号的内容吧」。
+- 两条补发后先 `kill -9` 旧进程（当时已 STOP），09:26:54 重新启动，
+  PID **2325**，09:27:09 health `ok=true`（group=今年一起发大财 rows=35）。
+  重启后日志无重复自动回复。也就是说这次共漏了 L、目标90斤 两位群友对同一
+  条早安的引用；前一条 09:21 记录里「未补回 L」只反映当时的待定状态，现已补上。
+
+## 最新更新（2026-12-28 09:21：修复群友引用机器人消息不回复）
+
+- 09:10:21，群友 L 引用机器人 09:05 的早安消息发「你什么时候想起临刑前的
+  雨？」。日志只有 `new message from L: 你什么时候想起临刑前的雨？`，没有
+  `message quote …`，也没有 `chat`/`DeepSeek request` → 机器人没有把它识别成
+  “引用机器人”。当时 PID 1701 活着且 health `ok=true`，不是挂了或断网。
+- 根因有三层：① 全窗 Vision OCR（1760×1280）返回 31 行，但完全没返回那条
+  浅灰色引用卡；对同一张截图再跑 3 次仍是 31 行同样结果，而只裁剪聊天区域
+  OCR 能识别出两行引用。第一次轮询因此只记录了问题正文，没带 quote。
+  ② 09:13:33 OCR 终于读到引用行时，`parse_messages` 的块切分用
+  `gap > 1.8 * max(prev.h,row.h)`：实际行距 64.8px，阈值 68.8px（引用行更
+  高），引用和正文被拼成同一个非 muted 块，既没 `quote`，`is_at_me` 也假。
+  ③ `MessageTracker` 的 key 原来只有（文本,方向），后来才出现的引用不会让
+  消息重新交给 runtime（仅修②后正文不变，原 key 已 seen）。
+- 修复：`parse_messages` 在 muted 状态变化处切块（不再只靠高度阈值）；
+  `MessageTracker` 的 key 为此类“正文没 @ 机器人、但引用目标是机器人”的
+  消息加入 `"quote"` 标记，迟到的引用会重新投递一次，而正文已 @ 机器人时
+  不让引用导致重复回复、引用别人时不让普通消息重复入日志。app 构造
+  `MessageTracker` 时传入机器人昵称/别名。新增 `VisualTransport._recover_quotes`：
+  新的未 @ 消息没有 quote 时，裁剪该消息到下一消息/输入框顶部之间的聊天
+  区域再 OCR；找到引用后挂回消息，并记住无引用变体避免每轮重复裁剪。
+- 回归：新增 `test_quote_splits_from_message_when_gap_is_below_old_threshold`、
+  `test_late_quote_requeues_message_once`、`test_late_quote_of_another_member_does_not_requeue`、
+  `test_late_quote_does_not_requeue_text_mention`、
+  `test_quote_appearing_after_message_text_triggers_one_reply`、
+  `test_chat_pane_crop_recovers_quote_missed_by_full_ocr`。宿主与 guest 均
+  **680 passed, 2 skipped**。用保存的 09:13 原截图回放：日志
+  `recovered quote sender=小齐哥 for message at y=829 bot=True`，poll 结果中
+  L 的 `is_at_me=True`，`quote_sender=小齐哥`、`quote_kind=text`。
+- 09:21:00 `launchctl kickstart -k gui/501/com.wxbot`，PID **2166**；
+  09:21:05 health `ok=true`（group=今年一起发大财 rows=30）。备份在 guest
+  `/tmp/wxbot_pre_quote_fix_20261228-0921.tar.gz`。这次没有在群里补回 L；
+  修复会从下一条引用起生效，若需要可以按原消息引用后补答。
+
+## 最新更新（2026-12-28 09:07：修复长图昵称绑定并补发胡总早安）
+
+- 早晨 08:33 胡总（群昵称「一颗苹果、」）发了一张汽车长图，机器人把昵称行
+  「一颗苹果、」当成一条 sender=群成员的正文，图片水印「vivo X300 Pro|m」又
+  成了另一条消息，两次 `morning greeting skip reason=unknown_sender`。
+  根因：`parse_messages.is_sender_candidate` 要求昵称后 80px 内跟着下一条文字
+  且横向偏移 15–60px；这张长图中昵称在 y≈458，下一条 OCR 文字在 y≈704/935，
+  绑定失败。画像里「一颗苹果、 → 胡总」本身是对的。
+- 修复：`parse_messages` 增加可选 `known_sender_names`；若一行短文本是已知成员
+  名、位于左侧且下一文字行相隔 >80px，就把它当发送者标签（用于长图无文字行）；
+  新增 `pending_sender is None` 保护，避免把真实正文误当标签。app 用与
+  sender resolver 同一份名单（primary_users、别名、画像 member keys、roster）
+  构造 `known_sender_names`，经 `MonitorDeps` → `VisualTransport` 传给解析器。
+- 同步修了引用长图的边界：`locate_quote_target` 先按原规则找，找不到才用
+  `image_height` / `0.25*chat_width` 的宽松 sender 范围做第二遍；`quote_card_confirmed`
+  在输入区看到匹配的发送者引用标签时可确认图片引用卡（缩略图无文字）。
+- 测试新增实际截图行：`test_known_sender_label_binds_to_tall_image_without_nearby_text`、
+  `test_locate_quote_target_loosens_sender_bounds_for_tall_images`、
+  `test_quote_card_confirms_image_quote_by_sender_label`；宿主/guest 均
+  **674 passed, 2 skipped**。修复后重读屏幕，胡总那条图片消息 sender 已解析为
+  「一颗苹果、」，不再是「群成员」。
+- 09:00 窗口已过，按用户要求手动补发：生成时用原发送时刻 08:33，称呼「胡总」，
+  12/28 无节日所以两行，引用胡总原图：
+  `小齐哥向胡总道早安～` / `“我去旅行，是因为我决定了要去，并不是因为对风景的兴趣。”——加西亚·马尔克斯`。
+  09:05 发送成功，`runtime/morning_greeting_state.json` 记录
+  `last_date=2026-12-28`、`last_sender=一颗苹果、`、`last_recipient=胡总`、
+  `last_result=sent`。
+- 部署：先 09:02:43 重启加载发送者修复（PID 1625），再 09:06:03 重启加载引用
+  修复（PID **1701**），09:06:16 health `ok=true`。备份
+  `/tmp/wxbot_pre_sender_fix_20261228-090222.tar.gz`（guest 原样备份，已拷一份到宿主）。
+  注意：长图里的车牌/水印 OCR 在连续帧间不稳定，读屏过程中会多登记一些重复的
+  OCR 片段到 chat_log；未影响补发与每日一次锁，属于待后续治理的 OCR 噪声。
+
 ## 最新更新（2026-12-27 22:44：早安马尔克斯名句库 16 条扩到 50 条）
 
 - 用户嫌 16 条太少，要求用 web search 搜索后扩到 50 条。新增 34 条，现有

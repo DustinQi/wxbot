@@ -122,6 +122,19 @@ def test_morning_greeting_config_defaults():
     assert enabled.morning_greeting_enabled is True
 
 
+def test_goodnight_greeting_config_defaults():
+    cfg = load_config(BASE)
+    assert cfg.goodnight_greeting_enabled is False
+    assert (
+        cfg.goodnight_greeting_state_file
+        == "runtime/goodnight_greeting_state.json"
+    )
+    enabled = load_config(
+        {**BASE, "GOODNIGHT_GREETING_ENABLED": "true"}
+    )
+    assert enabled.goodnight_greeting_enabled is True
+
+
 def test_voice_config_defaults():
     cfg = load_config(BASE)
     assert cfg.voice_enabled is False
@@ -206,8 +219,21 @@ def test_image_rule_config_defaults():
     assert cfg.image_soft_daily_limit == 30
     assert cfg.image_soft_cooldown_seconds == 300
     assert cfg.image_soft_rule_cooldown_seconds == 600
+    assert cfg.image_soft_local_probability == 0.2
     assert cfg.image_rules_file == "prompts/image_rules.json"
     assert cfg.image_rule_state_file == "runtime/image_rules_state.json"
+    assert cfg.local_meme_enabled is False
+    assert cfg.local_meme_library_dir == "runtime/meme_library"
+
+    local = load_config(
+        {
+            **BASE,
+            "LOCAL_MEME_ENABLED": "true",
+            "LOCAL_MEME_LIBRARY_DIR": "runtime/custom_memes",
+        }
+    )
+    assert local.local_meme_enabled is True
+    assert local.local_meme_library_dir == "runtime/custom_memes"
 
 
 def test_emoji_config_defaults_and_validation():

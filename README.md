@@ -6,9 +6,15 @@
 
 早安功能（`MORNING_GREETING_ENABLED=true`）：本地时间 08:30～09:00 内，引用当天第一位非 @机器人 的群友消息，发送三行：`小齐哥向{画像常用称呼}道早安～`、当天若有主要节日则加一句节日祝语、最后从固定 50 条名句库随机抽一句并署 `——加西亚·马尔克斯`。没有节日就省略第二行；窗口内无发言则不发；每天每群最多一次并持久化到 `runtime/morning_greeting_state.json`。节日和名句都在 `prompts/morning_greeting.json`，同日多条节日取列表第一条；农历节日表含 2027 年，跨年时补下一年。重启后不从日志补发。
 
+晚安功能（`GOODNIGHT_GREETING_ENABLED=true`）：本地时间 **23:30:00～23:59:59** 内，引用这个窗口里第一位非 @机器人的群友消息，发送三行：`小齐哥向{画像常用称呼}道晚安～`、从同一份 50 条名句库随机抽一句并署 `——加西亚·马尔克斯`、`{画像常用称呼}早点睡吧，别熬夜了～`。不检测节日；窗口内无发言则不发；每天每群最多一次，状态在 `runtime/goodnight_greeting_state.json`；跳过 @机器人消息和「群成员」这类占位昵称，重启后不从日志补发。
+
 `WEB_SEARCH_PROVIDER` 默认 `deepseek`：使用 DeepSeek 原生服务端工具 `deepseek_web_search` 和 `deepseek_read_url`（读取群友消息里的链接，支持保留 `server_tool_calls` 跨轮追问）。联网搜索是否开启仍由原 `search_gate` 规则决定；思考模式按请求控制：**只有群友对机器人的指令明确要求「深度思考 / 深入分析 / 认真推敲」等含义时，本次 `deepseek_web_search` 才传 `thinking=enabled`（深度思考搜索），否则一律 `thinking=disabled`（普通搜索）**；否定说法（如「不用深度思考」）和关于深度思考的提问不会开启，`deepseek_read_url` 永远不开启思考。原生通道/搜索调用全部失败时自动回退旧的本地工具通道 AnySearch → Bing（`WEB_SEARCH_FALLBACK_ENABLED=false` 可关闭回退）。`WEB_SEARCH_PROVIDER=anysearch` 或 `bing` 可强制只用旧通道；AnySearch 匿名可试用，配置 `ANYSEARCH_API_KEY` 后每天 1000 次免费额度。
 
-回复支持**发送表情**（只发送，不做入站识别）：Unicode emoji（如 😂👍❤️）直接随文字气泡发送；微信内置小黄脸使用官方方括号代码（如 `[微笑][捂脸][旺柴]`），guest 微信 4.2.1 实测粘贴后在输入框即渲染为内置黄脸，沿用现有文字剪贴板 RPA，无需点表情面板。`core/emoji.py` 负责规范化别名（如 `[狗头]`→`[旺柴]`）、白名单校验和整条回复合计上限（`EMOJI_MAX_PER_REPLY` 默认 3，`EMOJI_ENABLED=false` 可关闭）；分段发送不会切断表情代码或组合 emoji。暂不支持自定义贴纸/图片/GIF。
+回复支持**发送文字表情**：Unicode emoji（如 😂👍❤️）直接随文字气泡发送；微信内置小黄脸使用官方方括号代码（如 `[微笑][捂脸][旺柴]`），guest 微信 4.2.1 实测粘贴后在输入框即渲染为内置黄脸，沿用现有文字剪贴板 RPA，无需点表情面板。`core/emoji.py` 负责规范化别名（如 `[狗头]`→`[旺柴]`）、白名单校验和整条回复合计上限（`EMOJI_MAX_PER_REPLY` 默认 3，`EMOJI_ENABLED=false` 可关闭）；分段发送不会切断表情代码或组合 emoji。
+
+**图片/表情包发送**：明确说「来张猫猫头的表情」时，`core/image_search.py` 解析主题→AnySearch 图片搜索（失败回退 ddgs）→下载静态 JPG/PNG→视觉模型选图；软规则 `prompts/image_rules.json` 也会按概率配图。软规则先给本地图库独立的 **20%** 抽签（`IMAGE_SOFT_LOCAL_PROBABILITY`，不看群冷却/每日额度/规则冷却）；抽中后命中并发图成功就不再文字回复、也不记软规则额度。本地候选分两层：先查原来的 4 条强关键词规则，没有命中时再用 `mood_triggers` 的情绪词表按 `tag` 选图（`happy/sad/angry/confused/shy/daily`，共 157 个词）；两层共用同一次 20% 抽签，强关键词优先。本地没发出去（没抽中、没命中或发送失败）才走原来的在线闸门（规则概率 35%/35%/10%/10%、群冷却 300s、每群每日 30、规则冷却 600s）。`LOCAL_MEME_ENABLED=true` 时，明确要图和软规则都会优先从 dsh-meme 插件导出的本地图库快照（`LOCAL_MEME_LIBRARY_DIR=runtime/meme_library`）选图。本地库由宿主机 `tools/export_dsh_meme_library.py` 把 dsh-meme 已启用图库的 `index.db` 元数据与图片导出为 `library.json` + `files/`，再复制到 guest。快照是只读的，dsh-meme 继续负责在 DSH 里管理图库；新增/修改图库后需重跑导出并同步。微信 4.2.1 macOS 会把剪贴板粘贴的 GIF 转成 PNG 首帧，所以 `Sender.send_image()` 对 `.gif` 改走 **Finder 拖拽**：`open -R` 选中文件→System Events 把 Finder 置前→按 OCR 到文件标签坐标，用 CGEvent 拖进微信输入区→定位发送按钮点击；成功时微信显示「[动画表情]」并保留动画。拖拽失败自动回退原剪贴板路径；静态图片仍走剪贴板。
+
+**发送失败防护**：`BotRuntime` 发送 chunk 前的状态检查用 `poll(allow_refresh=False)`，不会在发送瞬间触发 sidebar stale 的滚动/切群刷新。`Sender.send_text()` 若连续 3 次找不到「发送」按钮，会把最后一张截图和 OCR 结果保存到 `CAPTURE_DIR`（PNG + 同名 `.json`），清掉输入文字和引用卡片，然后**只在尚未点击过发送按钮时**安全重试一次；已经点过发送按钮但验证失败的不会整段重发，避免重复。微信窗口被最小化时 `set_minimized(..., False)` 会 fallback 到 `AXWindows` 恢复窗口（原先 `AXMainWindow` 为空时会失效）。
 
 聊天样本来自 OCR，可能把语气词「艹」误读成 `#`。`core/hashtag_guard.py` 在风格学习/历史工具读取时还原 `OCR "#，…" → "艹，…"` 并移除井号噪声，风格提炼提示词明确不把 `#` 当标点/口头禅，回复发送前也会移除 `#话题` 式结尾并禁止模型模仿 OCR 的 `#` 标点；原始 `runtime/chat_log` 保留 OCR 原记录不改写。
 
@@ -20,7 +26,7 @@
 
 ```bash
 cd /Volumes/work/repo/wxbot
-./venv/bin/pytest -q          # 671 passed, 2 skipped
+./venv/bin/pytest -q          # 719 passed, 2 skipped
 cp .env.example .env          # 填入 DEEPSEEK_API_KEY / 群名 / 大号昵称
 chmod 600 .env
 ./run.sh                      # caffeinate + app.py

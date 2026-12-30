@@ -19,6 +19,7 @@ from bridge.ocr import recognize
 from bridge.window import find_wechat_window
 from config import load_config
 from core.health import health_error
+from core.tcc_permissions import system_events_authorized
 
 
 def network_ok() -> bool:
@@ -76,6 +77,7 @@ def main() -> int:
         "error": err,
         "group": group_title,
         "rows": row_count,
+        "system_events_authorized": system_events_authorized(),
         "ts": datetime.now().isoformat(),
     }
     print(json.dumps(payload, ensure_ascii=False))

@@ -474,6 +474,7 @@ def parse_messages(
     title_height_ratio: float = TITLE_HEIGHT_RATIO,
     input_y_ratio: float = INPUT_AREA_RATIO,
     is_muted: Callable[[OcrRow], bool] | None = None,
+    known_sender_names: Sequence[str] = (),
 ) -> list[ParsedMessage]:
     chat_left = image_width * chat_pane_x_ratio
     chat_width = image_width - chat_left
@@ -491,6 +492,11 @@ def parse_messages(
     filtered.sort(key=lambda row: (row.y, row.x))
     if not filtered:
         return []
+    known_sender_keys = {
+        normalize_sender(name)
+        for name in known_sender_names
+        if normalize_sender(name)
+    }
 
     def is_sender_candidate(index: int) -> bool:
         if index + 1 >= len(filtered):
@@ -499,16 +505,25 @@ def parse_messages(
         if len(row.text.strip()) > 20:
             return False
         top_gap = nxt.y - row.y
-        if not (0 < top_gap <= 80):
-            return False
         x_offset = nxt.x - row.x
-        return 15 <= x_offset <= 60
+        if 0 < top_gap <= SENDER_LABEL_MAX_GAP and (
+            15 <= x_offset <= 60
+        ):
+            return True
+        # A long image may have no OCR text until a watermark near its
+        # bottom. In that case the sender label is far above the next text
+        # row, but a known member name still identifies it safely.
+        return (
+            normalize_sender(row.text) in known_sender_keys
+            and top_gap > SENDER_LABEL_MAX_GAP
+            and row.x < chat_left + 0.55 * chat_width
+        )
 
     entries: list[tuple[OcrRow, str | None]] = []
     pending_sender: str | None = None
     index = 0
     while index < len(filtered):
-        if is_sender_candidate(index):
+        if pending_sender is None and is_sender_candidate(index):
             pending_sender = filtered[index].text.strip()
             index += 1
             continue
@@ -519,6 +534,11 @@ def parse_messages(
     if not entries:
         return []
 
+    muted_by_row = (
+        {id(row): bool(is_muted(row)) for row, _ in entries}
+        if is_muted is not None
+        else None
+    )
     blocks: list[list[tuple[OcrRow, str | None]]] = []
     current = [entries[0]]
     for entry in entries[1:]:
@@ -526,10 +546,19 @@ def parse_messages(
         row, sender = entry
         gap = row.y - previous_row.y
         same_x = abs(row.x - previous_row.x) <= 40
+        # Muted rows are quote cards. The usual start-to-start gap test can
+        # miss the boundary when the quote line is taller than the message
+        # line (seen live: a 64px gap against a 69px threshold), so split
+        # whenever the muted state changes as well.
         if (
             sender is not None
             or gap > 1.8 * max(previous_row.h, row.h)
             or not same_x
+            or (
+                muted_by_row is not None
+                and muted_by_row[id(previous_row)]
+                != muted_by_row[id(row)]
+            )
         ):
             blocks.append(current)
             current = [entry]

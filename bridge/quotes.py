@@ -860,22 +860,73 @@ class QuoteResolver:
             min_height=VIEWER_CONTENT_MIN_SIZE,
         )
 
+    def _capture_viewer_from_screen(
+        self, viewer: WindowInfo
+    ) -> Any | None:
+        """Crop a freshly opened viewer out of a full-screen capture.
+
+        ``screencapture -l <window-id>`` can fail for a window that is
+        already visible on screen (transiently no backing store).  The
+        on-screen pixels are still available through a screen capture.
+        """
+        deps = self._deps
+        try:
+            screen_image, screen_w, screen_h = deps.capture_screen()
+            if screen_w <= 0 or screen_h <= 0:
+                return None
+            image_w, image_h = deps.image_size(screen_image)
+            if image_w <= 0 or image_h <= 0:
+                return None
+            scale_x = image_w / screen_w
+            scale_y = image_h / screen_h
+            x = max(0.0, viewer.x * scale_x)
+            y = max(0.0, viewer.y * scale_y)
+            w = min(image_w - x, viewer.width * scale_x)
+            h = min(image_h - y, viewer.height * scale_y)
+            if w <= 0 or h <= 0:
+                return None
+            return deps.crop_image(screen_image, x, y, w, h)
+        except Exception:
+            return None
+
     def _wait_for_rendered_viewer(
         self, viewer: WindowInfo
     ) -> tuple[Any, BBox | None]:
         deps = self._deps
+        capture_failures = 0
+        last_error: Exception | None = None
         for attempt in range(VIEWER_RENDER_POLL_ATTEMPTS):
-            image = deps.capture_window(viewer)
-            if image is None:
-                return None, None
-            content = self._viewer_content(image)
-            if content is not None:
-                return image, content
+            try:
+                image = deps.capture_window(viewer)
+            except Exception as exc:  # noqa: BLE001
+                # WeChat's viewer window can appear in CGWindowList before
+                # WindowServer can hand out its backing store; screencapture
+                # then fails with "could not create image from window".
+                # Retry until the window becomes capturable.
+                capture_failures += 1
+                last_error = exc
+                image = None
+            if image is not None:
+                content = self._viewer_content(image)
+                if content is not None:
+                    return image, content
             if attempt + 1 < VIEWER_RENDER_POLL_ATTEMPTS:
                 deps.sleep(VIEWER_RENDER_POLL_INTERVAL_S)
-        self._warn(
-            "image viewer content not rendered; treating as failed"
-        )
+        if capture_failures:
+            self._warn(
+                f"image viewer capture failed "
+                f"{capture_failures}/{VIEWER_RENDER_POLL_ATTEMPTS} "
+                f"times: {last_error}"
+            )
+            fallback = self._capture_viewer_from_screen(viewer)
+            if fallback is not None:
+                content = self._viewer_content(fallback)
+                if content is not None:
+                    return fallback, content
+        else:
+            self._warn(
+                "image viewer content not rendered; treating as failed"
+            )
         return None, None
 
     def resolve_image(

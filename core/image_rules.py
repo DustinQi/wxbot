@@ -27,6 +27,13 @@ class ImageRuleCandidate:
     rule_id: str
     query: str
     probability: float
+    tag: str = ""
+
+
+@dataclass(frozen=True)
+class MoodTrigger:
+    tag: str
+    keywords: tuple[str, ...]
 
 
 DEFAULT_IMAGE_RULES: tuple[ImageRule, ...] = (
@@ -119,19 +126,76 @@ def load_image_rules(
         return list(DEFAULT_IMAGE_RULES)
 
 
+def load_mood_triggers(
+    path: str | Path,
+    logger: logging.Logger | None = None,
+) -> list[MoodTrigger]:
+    """Read the optional tag-based mood trigger list from image_rules.json."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw_triggers = (
+            data.get("mood_triggers") if isinstance(data, dict) else None
+        )
+        if not isinstance(raw_triggers, list):
+            raise ValueError("mood_triggers 不是数组")
+        triggers: list[MoodTrigger] = []
+        seen_tags: set[str] = set()
+        for item in raw_triggers:
+            if not isinstance(item, dict):
+                continue
+            tag = str(item.get("tag") or "").strip().casefold()
+            raw_keywords = item.get("keywords")
+            if (
+                not tag
+                or tag in seen_tags
+                or not isinstance(raw_keywords, list)
+            ):
+                continue
+            keywords = tuple(
+                dict.fromkeys(
+                    str(keyword).strip()
+                    for keyword in raw_keywords
+                    if str(keyword).strip()
+                )
+            )
+            if not keywords:
+                continue
+            seen_tags.add(tag)
+            triggers.append(
+                MoodTrigger(tag=tag, keywords=keywords)
+            )
+        if not triggers:
+            raise ValueError("没有有效 mood_triggers")
+        return triggers
+    except Exception as exc:  # noqa: BLE001 - optional fallback disabled
+        if logger is not None:
+            logger.warning(
+                "image mood triggers unavailable (%s); disabled", exc
+            )
+        return []
+
+
 _NEGATION_RE = re.compile(
     r"(?:别|不要|不用|不想|不许|不准|没必要)(?:再|去|急着|老是|总是)?\s*$"
 )
+_MOOD_NEGATION_RE = re.compile(
+    r"(?:不|没|没有|别|不要|不用|不想|不许|不准|没必要)"
+    r"(?:再|去|急着|老是|总是)?\s*$"
+)
 
 
-def _matches_unnegated(text: str, keyword: str) -> bool:
+def _matches_unnegated(
+    text: str,
+    keyword: str,
+    negation_re: re.Pattern[str] = _NEGATION_RE,
+) -> bool:
     start = 0
     while True:
         position = text.find(keyword, start)
         if position < 0:
             return False
         before = text[max(0, position - 5) : position]
-        if not _NEGATION_RE.search(before):
+        if not negation_re.search(before):
             return True
         start = position + len(keyword)
 
@@ -146,6 +210,18 @@ def _match_rule(text: str, rules: list[ImageRule]) -> ImageRule | None:
     return None
 
 
+def _match_mood(
+    text: str, triggers: list[MoodTrigger]
+) -> MoodTrigger | None:
+    for trigger in triggers:
+        if any(
+            _matches_unnegated(text, keyword, _MOOD_NEGATION_RE)
+            for keyword in trigger.keywords
+        ):
+            return trigger
+    return None
+
+
 class ImageRuleGate:
     def __init__(
         self,
@@ -154,6 +230,8 @@ class ImageRuleGate:
         daily_limit: int,
         cooldown_seconds: float,
         rule_cooldown_seconds: float,
+        local_probability: float = 0.2,
+        mood_triggers: list[MoodTrigger] | None = None,
         state_path: str | Path,
         logger: logging.Logger,
         clock: Callable[[], datetime] = datetime.now,
@@ -165,6 +243,10 @@ class ImageRuleGate:
         self._rule_cooldown_seconds = max(
             0.0, float(rule_cooldown_seconds)
         )
+        self._local_probability = min(
+            1.0, max(0.0, float(local_probability))
+        )
+        self._mood_triggers = list(mood_triggers or [])
         self._state_path = Path(state_path)
         self._logger = logger
         self._clock = clock
@@ -283,6 +365,40 @@ class ImageRuleGate:
             rule_id=rule.rule_id,
             query=rule.query,
             probability=rule.probability,
+        )
+
+    def consider_local(self, text: str) -> ImageRuleCandidate | None:
+        """20%-style local-only roll: no cooldown, quota, or rule limits."""
+        rule = _match_rule(text, self._rules)
+        if rule is None:
+            mood = _match_mood(text, self._mood_triggers)
+            if mood is None:
+                return None
+            if self._rng.random() >= self._local_probability:
+                self._logger.info(
+                    "local image mood skip tag=%s reason=probability "
+                    "p=%.2f",
+                    mood.tag,
+                    self._local_probability,
+                )
+                return None
+            return ImageRuleCandidate(
+                rule_id=f"mood_{mood.tag}",
+                query="",
+                probability=self._local_probability,
+                tag=mood.tag,
+            )
+        if self._rng.random() >= self._local_probability:
+            self._logger.info(
+                "local image rule skip id=%s reason=probability p=%.2f",
+                rule.rule_id,
+                self._local_probability,
+            )
+            return None
+        return ImageRuleCandidate(
+            rule_id=rule.rule_id,
+            query=rule.query,
+            probability=self._local_probability,
         )
 
     def mark_sent(

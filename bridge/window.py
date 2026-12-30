@@ -206,9 +206,23 @@ def set_minimized(window: WindowInfo, minimized: bool) -> None:
         return
     app = apps[0]
     ax_app = AXUIElementCreateApplication(app.processIdentifier())
-    err, ax_window = AXUIElementCopyAttributeValue(ax_app, "AXMainWindow", None)
-    if err != 0 or ax_window is None:
+    err, ax_window = AXUIElementCopyAttributeValue(
+        ax_app, "AXMainWindow", None
+    )
+    windows = [ax_window] if err == 0 and ax_window is not None else []
+    if not windows:
+        # AXMainWindow is absent while the only window is minimized, so
+        # a minimized WeChat window can otherwise never be restored.
+        err, ax_windows = AXUIElementCopyAttributeValue(
+            ax_app, "AXWindows", None
+        )
+        if err == 0 and ax_windows is not None:
+            windows = list(ax_windows)
+    if not windows:
         return
-    AXUIElementSetAttributeValue(ax_window, "AXMinimized", minimized)
+    for ax_window in windows:
+        AXUIElementSetAttributeValue(
+            ax_window, "AXMinimized", minimized
+        )
     if not minimized:
         app.activateWithOptions_(1)

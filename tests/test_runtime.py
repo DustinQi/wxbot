@@ -3,6 +3,7 @@ from pathlib import Path
 from core.chat import ChatResult
 from core.image_search import ImageCandidate, ImageRequest, PreparedImage
 from core.image_rules import ImageRuleCandidate
+from core.meme_library import MemeEntry
 from core.runtime import (
     BotRuntime,
     EMPTY_MENTION_PROMPT,
@@ -37,12 +38,14 @@ class FakeTransport:
         self.send_quote_ok = send_quote_ok
         self.send_voice_ok = send_voice_ok
         self.send_image_ok = send_image_ok
+        self.poll_calls = []
 
     @property
     def active_group(self):
         return self._active_group
 
-    def poll(self):
+    def poll(self, *, allow_refresh=True):
+        self.poll_calls.append(allow_refresh)
         if not self._batches:
             return []
         batch = self._batches.pop(0)
@@ -98,15 +101,33 @@ class FakeImageSearch:
         return self.prepared
 
 
-class FakeImageRuleGate:
-    def __init__(self, candidate=None):
-        self.candidate = candidate
+class FakeLocalMemes:
+    def __init__(self, hit=None):
+        self.hit = hit
         self.calls = []
+        self.tag_calls = []
+
+    def pick(self, query, tag=""):
+        self.calls.append(query)
+        self.tag_calls.append(tag)
+        return self.hit
+
+
+class FakeImageRuleGate:
+    def __init__(self, candidate=None, local_candidate=None):
+        self.candidate = candidate
+        self.local_candidate = local_candidate
+        self.calls = []
+        self.local_calls = []
         self.sent = []
 
     def consider(self, group, text):
         self.calls.append((group, text))
         return self.candidate
+
+    def consider_local(self, text):
+        self.local_calls.append(text)
+        return self.local_candidate
 
     def mark_sent(self, group, rule_id):
         self.sent.append((group, rule_id))
@@ -146,9 +167,12 @@ def make_runtime(
     voice_text=None,
     send_voice_ok=True,
     image_search=None,
+    local_memes=None,
     image_rules=None,
+    image_intent=None,
     send_image_ok=True,
     morning_greeting=None,
+    goodnight_greeting=None,
 ):
     transport = FakeTransport(
         batches,
@@ -165,8 +189,11 @@ def make_runtime(
         config=load_config({**BASE, **(env or {})}),
         logger=RecordingLogger(),
         image_search=image_search,
+        local_memes=local_memes,
         image_rules=image_rules,
+        image_intent=image_intent,
         morning_greeting=morning_greeting,
+        goodnight_greeting=goodnight_greeting,
     )
     return runtime, transport, chat
 
@@ -188,6 +215,21 @@ def test_runtime_replies_to_at_message_with_quote():
         ("bot-test", "ref-1", "你好呀")
     ]
     assert transport.sent_text == []
+
+
+def test_runtime_pre_send_poll_does_not_trigger_ui_refresh():
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="@小齐哥 测试",
+        is_at_me=True,
+        msg_ref="ref-1",
+    )
+    runtime, transport, chat = make_runtime([[message]])
+
+    runtime.tick()
+
+    assert transport.poll_calls[:3] == [True, False, True]
 
 
 def test_runtime_collects_non_at_message_without_reply():
@@ -299,6 +341,96 @@ def test_runtime_records_morning_greeting_send_failure():
     runtime.tick()
 
     assert transport.sent_quotes == [("bot-test", "ref-1", "早安")]
+    assert gate.results == [False]
+    assert chat.calls == []
+
+
+def test_runtime_sends_goodnight_greeting_by_quoting_first_message():
+    class FakeGate:
+        def __init__(self):
+            self.considered = []
+            self.results = []
+
+        def consider(self, message):
+            self.considered.append(message)
+            return type(
+                "Greeting",
+                (),
+                {
+                    "group": message.group,
+                    "sender": message.sender,
+                    "recipient": "7姐",
+                    "text": "小齐哥向7姐道晚安～\n“一句名言。”——加西亚·马尔克斯\n7姐早点睡吧，别熬夜了～",
+                },
+            )()
+
+        def record_result(self, greeting, sent):
+            self.results.append((greeting, sent))
+
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="晚安",
+        is_at_me=False,
+        msg_ref="ref-1",
+    )
+    gate = FakeGate()
+    runtime, transport, chat = make_runtime(
+        [[message]], goodnight_greeting=gate
+    )
+
+    runtime.tick()
+
+    assert gate.considered == [message]
+    assert transport.sent_quotes == [
+        (
+            "bot-test",
+            "ref-1",
+            "小齐哥向7姐道晚安～\n“一句名言。”——加西亚·马尔克斯\n7姐早点睡吧，别熬夜了～",
+        )
+    ]
+    assert transport.sent_text == []
+    assert chat.calls == []
+    assert gate.results[0][1] is True
+
+
+def test_runtime_records_goodnight_greeting_send_failure():
+    class FailingGate:
+        def __init__(self):
+            self.results = []
+
+        def consider(self, message):
+            return type(
+                "Greeting",
+                (),
+                {
+                    "group": message.group,
+                    "sender": message.sender,
+                    "recipient": "7姐",
+                    "text": "晚安",
+                },
+            )()
+
+        def record_result(self, greeting, sent):
+            self.results.append(sent)
+
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="晚安",
+        is_at_me=False,
+        msg_ref="ref-1",
+    )
+    gate = FailingGate()
+    runtime, transport, chat = make_runtime(
+        [[message]],
+        goodnight_greeting=gate,
+        send_quote_ok=False,
+    )
+
+    runtime.tick()
+
+    assert transport.sent_quotes == [("bot-test", "ref-1", "晚安")]
     assert gate.results == [False]
     assert chat.calls == []
 
@@ -637,6 +769,300 @@ def test_runtime_image_send_failure_falls_back_to_text(tmp_path):
         ("bot-test", "ref-1", IMAGE_SEARCH_FAILED_NOTICE)
     ]
     assert not directory.exists()
+
+
+def local_meme(tmp_path, text="无语死鱼脸"):
+    path = tmp_path / "local-meme.jpg"
+    path.write_bytes(b"local-meme-bytes")
+    return MemeEntry(
+        path=path,
+        pack_id="dafeiyu-001",
+        pack_name="大肥鱼",
+        tag="sigh",
+        caption=text,
+        keywords="无语 叹气",
+        file_name=path.name,
+    )
+
+
+def test_runtime_local_meme_hit_skips_online_search(tmp_path):
+    hit = local_meme(tmp_path)
+    local = FakeLocalMemes(hit)
+    online = FakeImageSearch(None)
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="@小齐哥 来张无语表情",
+        is_at_me=True,
+        msg_ref="ref-1",
+    )
+    runtime, transport, chat = make_runtime(
+        [[message]],
+        image_search=online,
+        local_memes=local,
+    )
+
+    runtime.tick()
+
+    assert local.calls == ["无语"]
+    assert online.calls == []
+    assert transport.sent_images == [
+        ("bot-test", b"local-meme-bytes")
+    ]
+    assert chat.calls == []
+
+
+def test_runtime_uses_image_intent_when_strict_parser_misses(tmp_path):
+    hit = local_meme(tmp_path, text="色色")
+    local = FakeLocalMemes(hit)
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="@小齐哥 重新发个表情，要色色的",
+        is_at_me=True,
+        msg_ref="ref-1",
+    )
+    calls = []
+
+    def intent(text):
+        calls.append(text)
+        return ImageRequest(
+            query="色色", sticker=True, original=text
+        )
+
+    runtime, transport, chat = make_runtime(
+        [[message]],
+        local_memes=local,
+        image_intent=intent,
+    )
+
+    runtime.tick()
+
+    assert calls == ["重新发个表情,要色色的"]
+    assert local.calls == ["色色"]
+    assert transport.sent_images == [
+        ("bot-test", b"local-meme-bytes")
+    ]
+    assert chat.calls == []
+
+
+def test_runtime_image_intent_also_text_replies_text_after_image(tmp_path):
+    hit = local_meme(tmp_path, text="撒娇")
+    local = FakeLocalMemes(hit)
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="@小齐哥 写一篇100字以上检讨，再配一个撒娇表情",
+        is_at_me=True,
+        msg_ref="ref-1",
+    )
+
+    def intent(text):
+        return ImageRequest(
+            query="撒娇", sticker=True, original=text, also_text=True
+        )
+
+    runtime, transport, chat = make_runtime(
+        [[message]],
+        local_memes=local,
+        image_intent=intent,
+    )
+
+    runtime.tick()
+
+    assert transport.sent_images == [
+        ("bot-test", b"local-meme-bytes")
+    ]
+    assert len(chat.calls) == 1
+    assert "100字" in chat.calls[0][2]
+    assert transport.sent_quotes == [
+        ("bot-test", "ref-1", "你好呀")
+    ]
+
+
+def test_runtime_local_meme_hit_works_without_online_search(tmp_path):
+    hit = local_meme(tmp_path)
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="@小齐哥 来张无语表情",
+        is_at_me=True,
+        msg_ref="ref-1",
+    )
+    runtime, transport, chat = make_runtime(
+        [[message]], local_memes=FakeLocalMemes(hit)
+    )
+
+    runtime.tick()
+
+    assert transport.sent_images == [
+        ("bot-test", b"local-meme-bytes")
+    ]
+    assert chat.calls == []
+
+
+def test_runtime_local_meme_miss_falls_back_to_online_search(tmp_path):
+    local = FakeLocalMemes(None)
+    prepared_path = tmp_path / "online-cat.jpg"
+    prepared_path.write_bytes(b"online-cat-bytes")
+    prepared = PreparedImage(
+        path=prepared_path,
+        candidate=ImageCandidate(
+            title="猫猫头",
+            image_url="https://img.example/cat.jpg",
+            provider="anysearch",
+        ),
+        temp_dir=tmp_path,
+    )
+    online = FakeImageSearch(prepared)
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="@小齐哥 来张猫猫头的表情",
+        is_at_me=True,
+        msg_ref="ref-1",
+    )
+    runtime, transport, chat = make_runtime(
+        [[message]],
+        image_search=online,
+        local_memes=local,
+    )
+
+    runtime.tick()
+
+    assert local.calls == ["猫猫头"]
+    assert [call.query for call in online.calls] == ["猫猫头"]
+    assert transport.sent_images == [
+        ("bot-test", b"online-cat-bytes")
+    ]
+    assert chat.calls == []
+
+
+def test_runtime_soft_rule_uses_local_meme_first(tmp_path):
+    hit = local_meme(tmp_path, "笑死，笑到打滚")
+    local = FakeLocalMemes(hit)
+    online = FakeImageSearch(None)
+    gate = FakeImageRuleGate(
+        candidate=None,
+        local_candidate=ImageRuleCandidate(
+            rule_id="laugh",
+            query="笑死 表情包",
+            probability=0.2,
+        )
+    )
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="@小齐哥 笑死我了",
+        is_at_me=True,
+        msg_ref="ref-1",
+    )
+    runtime, transport, chat = make_runtime(
+        [[message]],
+        image_search=online,
+        local_memes=local,
+        image_rules=gate,
+    )
+
+    runtime.tick()
+
+    assert gate.local_calls == ["笑死我了"]
+    assert local.calls == ["笑死 表情包"]
+    assert online.calls == []
+    assert gate.calls == []
+    assert gate.sent == []
+    assert transport.sent_images == [
+        ("bot-test", b"local-meme-bytes")
+    ]
+    assert chat.calls == []
+
+
+def test_runtime_soft_rule_local_miss_falls_back_to_online_gate(tmp_path):
+    local = FakeLocalMemes(None)
+    directory = tmp_path / "soft-local-miss"
+    directory.mkdir()
+    path = directory / "laugh.jpg"
+    path.write_bytes(b"fake-laugh")
+    prepared = PreparedImage(
+        path=path,
+        candidate=ImageCandidate(
+            title="笑死表情包",
+            image_url="https://img.example/laugh.jpg",
+            provider="anysearch",
+        ),
+        temp_dir=directory,
+    )
+    gate = FakeImageRuleGate(
+        candidate=ImageRuleCandidate(
+            rule_id="laugh",
+            query="笑死 表情包",
+            probability=0.1,
+        ),
+        local_candidate=ImageRuleCandidate(
+            rule_id="laugh",
+            query="笑死 表情包",
+            probability=0.2,
+        ),
+    )
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="@小齐哥 笑死我了",
+        is_at_me=True,
+        msg_ref="ref-1",
+    )
+    runtime, transport, chat = make_runtime(
+        [[message]],
+        image_search=FakeImageSearch(prepared),
+        local_memes=local,
+        image_rules=gate,
+    )
+
+    runtime.tick()
+
+    assert gate.local_calls == ["笑死我了"]
+    assert local.calls == ["笑死 表情包"]
+    assert gate.calls == [("bot-test", "笑死我了")]
+    assert gate.sent == [("bot-test", "laugh")]
+    assert transport.sent_images == [("bot-test", b"fake-laugh")]
+    assert chat.calls == []
+
+
+def test_runtime_soft_rule_mood_candidate_uses_tag_pick(tmp_path):
+    hit = local_meme(tmp_path, "开心得转圈")
+    local = FakeLocalMemes(hit)
+    gate = FakeImageRuleGate(
+        local_candidate=ImageRuleCandidate(
+            rule_id="mood_happy",
+            query="",
+            probability=0.2,
+            tag="happy",
+        )
+    )
+    message = Message(
+        group="bot-test",
+        sender="DustinQ",
+        text="@小齐哥 今天真开心",
+        is_at_me=True,
+        msg_ref="ref-1",
+    )
+    runtime, transport, chat = make_runtime(
+        [[message]],
+        local_memes=local,
+        image_rules=gate,
+    )
+
+    runtime.tick()
+
+    assert gate.local_calls == ["今天真开心"]
+    assert local.calls == [""]
+    assert local.tag_calls == ["happy"]
+    assert gate.calls == []
+    assert gate.sent == []
+    assert transport.sent_images == [
+        ("bot-test", b"local-meme-bytes")
+    ]
+    assert chat.calls == []
 
 
 def test_runtime_soft_rule_sends_image_and_marks_gate(tmp_path):

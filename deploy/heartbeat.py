@@ -5,6 +5,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -16,6 +17,12 @@ from dotenv import load_dotenv
 
 TART = "/opt/homebrew/bin/tart"
 VM_NAME = "wxbot-sonoma"
+AUTH_REMINDER_PATH = ROOT / "runtime" / "auth_reminder_last"
+AUTH_REMINDER_INTERVAL_S = 3600
+AUTH_REMINDER_MESSAGE = (
+    "wxbot 需要 System Events 自动化授权：请在 guest 的系统设置 → "
+    "隐私与安全性 → 自动化，给 Python 打开 System Events"
+)
 
 
 def log(level: str, message: str) -> None:
@@ -37,7 +44,7 @@ def guest_ip() -> str | None:
         return None
 
 
-def check_guest(ip: str) -> tuple[bool, str, str]:
+def check_guest(ip: str) -> tuple[bool, str, str, dict]:
     key = os.environ.get(
         "HEARTBEAT_SSH_KEY",
         str(Path.home() / ".ssh" / "wxbot_vm_ed25519"),
@@ -69,7 +76,7 @@ def check_guest(ip: str) -> tuple[bool, str, str]:
             timeout=30,
         )
     except Exception as exc:
-        return False, f"ssh failed: {exc}", ""
+        return False, f"ssh failed: {exc}", "", {}
     lines = [
         line.strip()
         for line in proc.stdout.splitlines()
@@ -83,14 +90,14 @@ def check_guest(ip: str) -> tuple[bool, str, str]:
             payload = {}
     group = str(payload.get("group", ""))
     if proc.returncode == 0 and payload.get("ok") is True:
-        return True, "", group
+        return True, "", group, payload
     error = payload.get("error")
     if not error:
         error = (proc.stderr or proc.stdout or "").strip()[-300:]
-    return False, str(error or f"ssh exit {proc.returncode}"), group
+    return False, str(error or f"ssh exit {proc.returncode}"), group, payload
 
 
-def notify(message: str) -> None:
+def notify(message: str, *, title: str = "wxbot heartbeat failed") -> None:
     try:
         subprocess.run(
             [
@@ -99,7 +106,9 @@ def notify(message: str) -> None:
                 (
                     'display notification "'
                     + message.replace("\\", "\\\\").replace('"', '\\"')
-                    + '" with title "wxbot heartbeat failed"'
+                    + '" with title "'
+                    + title.replace("\\", "\\\\").replace('"', '\\"')
+                    + '"'
                 ),
             ],
             capture_output=True,
@@ -129,18 +138,42 @@ def notify(message: str) -> None:
         log("WARN", f"webhook notification failed: {exc}")
 
 
+def auth_reminder_due() -> bool:
+    """Only remind at most once an hour while authorization is missing."""
+    now = time.time()
+    try:
+        last = float(AUTH_REMINDER_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        last = 0.0
+    if now - last < AUTH_REMINDER_INTERVAL_S:
+        return False
+    try:
+        AUTH_REMINDER_PATH.parent.mkdir(parents=True, exist_ok=True)
+        AUTH_REMINDER_PATH.write_text(str(now), encoding="utf-8")
+    except Exception:
+        pass
+    return True
+
+
 def main() -> int:
     load_dotenv(ROOT / ".env")
     ip = guest_ip()
+    payload: dict = {}
     if not ip:
-        ok, error, group = False, f"VM {VM_NAME} not running / no IP", ""
+        ok, error, group = (
+            False,
+            f"VM {VM_NAME} not running / no IP",
+            "",
+        )
     else:
-        ok, error, group = check_guest(ip)
+        ok, error, group, payload = check_guest(ip)
+    auth = payload.get("system_events_authorized")
     status = {
         "ok": ok,
         "error": error,
         "group": group,
         "ip": ip,
+        "system_events_authorized": auth,
         "ts": datetime.now().isoformat(timespec="seconds"),
     }
     path = ROOT / "runtime" / "heartbeat.json"
@@ -151,6 +184,22 @@ def main() -> int:
     )
     if ok:
         log("INFO", f"ok group={group} ip={ip}")
+        if auth is False:
+            log(
+                "WARN",
+                "System Events automation authorization missing "
+                f"ip={ip}",
+            )
+            if auth_reminder_due():
+                notify(
+                    AUTH_REMINDER_MESSAGE,
+                    title="wxbot 授权提醒",
+                )
+        elif auth is True:
+            try:
+                AUTH_REMINDER_PATH.unlink(missing_ok=True)
+            except Exception:
+                pass
         return 0
     log("ERROR", f"failed: {error} ip={ip}")
     notify(error or "heartbeat failed")

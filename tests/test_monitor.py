@@ -147,14 +147,20 @@ def make_monitor(
     sender = FakeSender()
     if logger is None:
         logger = RecordingLogger()
+    config = load_config({**BASE, **(env or {})})
     deps = MonitorDeps(
         capture=capture,
         ocr=lambda image: image.rows,
         image_size=lambda image: (1896, 1416),
-        tracker=MessageTracker(),
+        tracker=MessageTracker(
+            mention_names=(
+                config.bot_nickname,
+                *config.bot_nickname_aliases,
+            )
+        ),
         chat=chat,
         sender=sender,
-        config=load_config({**BASE, **(env or {})}),
+        config=config,
         logger=logger,
         sleep=lambda seconds: None,
         collector=collector,
@@ -1119,3 +1125,117 @@ def test_resolver_exception_falls_back_to_snippet():
     assert chat.quotes == [
         QuotedMessage(sender="小齐哥", text=quote_text, kind="text")
     ]
+
+
+def test_quote_appearing_after_message_text_triggers_one_reply():
+    question = "你什么时候想起临刑前的雨？"
+    q1 = OcrRow(
+        "小齐哥：小齐哥向胡总道早安～“我去旅行，是因为我",
+        832,
+        314,
+        565,
+        38,
+    )
+    q2 = OcrRow(
+        "决定了要去，并不是因为对风景的兴趣。”—加西…",
+        832,
+        348,
+        569,
+        42,
+    )
+    mon, _, chat, sender = make_monitor(
+        [
+            frame(),
+            frame(message_rows(question, 250, sender="L")),
+            frame(
+                message_rows(question, 250, sender="L"),
+                [q1, q2],
+            ),
+        ],
+        quote_resolver=FakeResolver(),
+        quote_row_checker=muted_checker(q1, q2),
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == []
+
+    mon.tick()
+    assert chat.calls == [
+        ("bot-test", "L", "你什么时候想起临刑前的雨?")
+    ]
+    assert chat.quotes[0].kind == "text"
+    assert chat.quotes[0].sender == "小齐哥"
+    assert chat.quotes[0].text == (
+        "小齐哥向胡总道早安～“我去旅行，是因为我\n"
+        "决定了要去，并不是因为对风景的兴趣。”—加西…"
+    )
+    assert sender.sent == ["你好呀"]
+
+
+def test_chat_pane_crop_recovers_quote_missed_by_full_ocr():
+    question = "你什么时候想起临刑前的雨？"
+    q1 = OcrRow(
+        "小齐哥：小齐哥向胡总道早安～“我去旅行，是因为我",
+        832,
+        314,
+        565,
+        38,
+    )
+    q2 = OcrRow(
+        "决定了要去，并不是因为对风景的兴趣。”—加西…",
+        832,
+        348,
+        569,
+        42,
+    )
+    wanted = [
+        OcrRow(question, 832, 250, 240, 33),
+        q1,
+        q2,
+    ]
+    crop_calls = []
+
+    def crop(image, x, y, w, h):
+        crop_calls.append((x, y, w, h))
+        return FakeImage(
+            [
+                OcrRow(
+                    row.text,
+                    row.x - x,
+                    row.y - y,
+                    row.w,
+                    row.h,
+                )
+                for row in wanted
+            ]
+        )
+
+    def quote_checker(image):
+        return lambda row: row.text in {q1.text, q2.text}
+
+    mon, capture, chat, sender = make_monitor(
+        [
+            frame(),
+            frame(message_rows(question, 250, sender="L")),
+        ],
+        quote_resolver=FakeResolver(),
+        quote_row_checker=quote_checker,
+        crop_image=crop,
+    )
+    mon.tick()
+    mon.tick()
+    assert chat.calls == [
+        ("bot-test", "L", "你什么时候想起临刑前的雨?")
+    ]
+    assert chat.quotes[0].sender == "小齐哥"
+    assert chat.quotes[0].kind == "text"
+    assert sender.sent == ["你好呀"]
+    assert len(crop_calls) == 1
+
+    # A later full OCR pass still misses the faint quote; the recovered
+    # message must neither reply twice nor re-run the crop every poll.
+    mon.tick()
+    assert chat.calls == [
+        ("bot-test", "L", "你什么时候想起临刑前的雨?")
+    ]
+    assert len(crop_calls) == 1

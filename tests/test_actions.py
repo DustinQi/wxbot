@@ -5,8 +5,10 @@ from bridge.actions import (
     Sender,
     find_quote_menu_item,
     find_send_button,
+    find_send_button_by_region_ocr,
     input_click_point,
     locate_quote_target,
+    quote_card_confirmed,
     send_button_click_point,
     verify_sent,
 )
@@ -29,6 +31,8 @@ class FakeDeps:
         self.clicks = []
         self.paste_calls = []
         self.paste_image_calls = []
+        self.drag_file = None
+        self.drag_calls = []
         self.sleeps = []
         self.clear_calls = 0
         self.activations = 0
@@ -40,6 +44,7 @@ class FakeDeps:
         self.quote_fallback_mention = True
         self.logger = None
         self.capture_screen = None
+        self.save_failure_evidence = None
         self.window = WINDOW
         self.settle_s = 0.8
         self.chat_pane_x_ratio = 0.34
@@ -215,6 +220,34 @@ def test_locate_quote_target_matches_multiline_first_line():
     )
 
 
+def test_locate_quote_target_loosens_sender_bounds_for_tall_images():
+    sender = OcrRow("一颗苹果、", 739.6, 458.0, 117.7, 27.0)
+    plate = OcrRow("定F：MA766", 842.1, 704.0, 102.4, 31.0)
+    target = QuoteTarget("一颗苹果、", "定F：MA766", 704)
+    assert (
+        locate_quote_target(
+            [sender, plate], 1760, 1280, 0.32, target
+        )
+        is plate
+    )
+
+
+def test_quote_card_confirms_image_quote_by_sender_label():
+    plate = OcrRow("定F：MA766", 842.1, 704.0, 102.4, 31.0)
+    rows = [
+        plate,
+        OcrRow("长按触控板 语音输入", 800, 1100, 300, 25),
+        OcrRow("一颗苹果、：", 800, 1000, 150, 30),
+        OcrRow("*、e", 800, 1050, 50, 30),
+        SEND,
+    ]
+    assert quote_card_confirmed(
+        rows,
+        1280,
+        QuoteTarget("一颗苹果、", plate.text, plate.y),
+    )
+
+
 def test_send_button_click_point_uses_center():
     w = WindowInfo(127, 828, 39, 880, 640)
     p = send_button_click_point(
@@ -301,11 +334,131 @@ def test_sender_retries_send_button_lookup_when_ocr_misses():
     assert deps.paste_calls == ["spike 测试回复"]
 
 
+def test_sender_uses_region_ocr_fallback_when_full_ocr_misses_button():
+    deps = FakeDeps([[PLACEHOLDER], [OUT, PLACEHOLDER]])
+    calls = []
+
+    def region_ocr(image, input_top, min_x):
+        calls.append((input_top, min_x))
+        return SEND
+
+    deps.ocr_send_button_region = region_ocr
+    assert Sender(deps).send_text("spike 测试回复") is True
+    assert len(calls) == 1
+    assert calls[0] == pytest.approx(
+        (1280 * 0.76, 1760 * 0.34 + 0.55 * (1760 - 1760 * 0.34))
+    )
+    assert len(deps.clicks) == 2
+
+
+def test_find_send_button_by_region_ocr_translates_local_coords(
+    monkeypatch,
+):
+    from bridge import capture as capture_module
+    from bridge import ocr as ocr_module
+
+    seen = {}
+
+    def fake_image_size(image):
+        return (1760, 1280)
+
+    def fake_crop(image, x, y, w, h):
+        seen["crop"] = (x, y, w, h)
+        return "cropped"
+
+    def fake_recognize(image):
+        assert image == "cropped"
+        return [OcrRow("发送", 419, 228, 64, 26)]
+
+    monkeypatch.setattr(capture_module, "image_size", fake_image_size)
+    monkeypatch.setattr(capture_module, "crop_image", fake_crop)
+    monkeypatch.setattr(ocr_module, "recognize", fake_recognize)
+
+    min_x = 1760 * 0.32 + 0.55 * (1760 - 1760 * 0.32)
+    input_top = 1280 * 0.76
+    button = find_send_button_by_region_ocr("full", input_top, min_x)
+    assert button is not None
+    assert seen["crop"] == pytest.approx(
+        (min_x, input_top, 1760 - min_x, 1280 - input_top)
+    )
+    assert (button.x, button.y) == pytest.approx(
+        (419 + min_x, 228 + input_top)
+    )
+
+
 def test_sender_clears_draft_when_send_button_missing():
-    deps = FakeDeps([[PLACEHOLDER], [PLACEHOLDER], [PLACEHOLDER]])
+    deps = FakeDeps([[PLACEHOLDER]] * 6)
+    assert Sender(deps).send_text("spike 测试回复") is False
+    # One full attempt, one safe retry after the button was not found.
+    assert deps.paste_calls == ["spike 测试回复", "spike 测试回复"]
+    assert deps.clear_calls == 4
+
+
+def test_sender_retries_once_when_send_button_missing_and_records_evidence():
+    evidence = []
+    deps = FakeDeps(
+        [[PLACEHOLDER]] * 3 + [[SEND], [OUT, PLACEHOLDER]]
+    )
+    deps.save_failure_evidence = (
+        lambda image, rows, reason, text: evidence.append(
+            (reason, text, list(rows))
+        )
+        or "/tmp/send-failure.png"
+    )
+    assert Sender(deps).send_text("spike 测试回复") is True
+    assert deps.paste_calls == ["spike 测试回复", "spike 测试回复"]
+    assert deps.clear_calls == 3
+    assert len(evidence) == 1
+    assert evidence[0][0] == "send_button_not_found"
+    assert evidence[0][1] == "spike 测试回复"
+    assert evidence[0][2] == [PLACEHOLDER]
+
+
+def test_sender_does_not_retry_after_clicking_send_button():
+    deps = FakeDeps([[SEND], [INPUT], [INPUT]])
     assert Sender(deps).send_text("spike 测试回复") is False
     assert deps.paste_calls == ["spike 测试回复"]
     assert deps.clear_calls == 2
+
+
+def test_sender_clears_quote_card_and_retries_once():
+    sender = OcrRow("DustinQ", 739, 190, 92, 24)
+    target = OcrRow("@小齐哥 测试", 764, 242, 240, 40)
+    menu = [target, OcrRow("引用", 1007, 840, 58, 33)]
+    quote_input = [
+        OcrRow("DustinQ：@小齐哥 测试", 600, 1100, 300, 30),
+        OcrRow("回复", 640, 1019, 100, 30),
+    ]
+    send = [OcrRow("发送", 1639, 1195, 51, 28)]
+    out = [OcrRow("回复", 1414, 819, 171, 33), PLACEHOLDER]
+    deps = FakeDeps(
+        [
+            [sender, target],
+            menu,
+            quote_input,
+            [PLACEHOLDER],
+            [PLACEHOLDER],
+            [PLACEHOLDER],
+            quote_input,
+            [PLACEHOLDER],
+            [sender, target],
+            menu,
+            quote_input,
+            send,
+            out,
+        ]
+    )
+    assert (
+        Sender(deps).send_text(
+            "回复", QuoteTarget("DustinQ", "@小齐哥 测试", 250)
+        )
+        is True
+    )
+    assert deps.paste_calls == ["回复", "回复"]
+    assert len(deps.right_clicks) == 2
+    # First attempt: input quote clear + failure clear. Retry: quote
+    # setup clears the input once more before re-inserting the quote.
+    assert deps.clear_calls == 3
 
 
 def test_sender_retries_once_when_text_still_in_input():
@@ -633,6 +786,45 @@ def test_sender_image_pastes_and_clicks_send(tmp_path):
     assert deps.clicks
     # 第一次点输入框，最后一次点发送按钮
     assert len(deps.clicks) >= 2
+
+
+def test_sender_image_routes_gif_through_finder_drag(tmp_path):
+    path = tmp_path / "meme.gif"
+    path.write_bytes(b"GIF89a")
+    deps = FakeDeps([])
+    deps.drag_file = lambda p: deps.drag_calls.append(p) or True
+
+    assert Sender(deps).send_image(str(path)) is True
+
+    assert deps.drag_calls == [str(path)]
+    assert deps.paste_image_calls == []
+
+
+def test_sender_image_falls_back_to_clipboard_when_gif_drag_fails(
+    tmp_path,
+):
+    path = tmp_path / "meme.gif"
+    path.write_bytes(b"GIF89a")
+    deps = FakeDeps([[SEND]])
+    deps.drag_file = lambda p: deps.drag_calls.append(p) or False
+
+    assert Sender(deps).send_image(str(path)) is True
+
+    assert deps.drag_calls == [str(path)]
+    assert deps.paste_image_calls == [str(path)]
+    assert deps.clicks
+
+
+def test_sender_image_does_not_drag_static_images(tmp_path):
+    path = tmp_path / "meme.png"
+    path.write_bytes(b"PNG")
+    deps = FakeDeps([[SEND]])
+    deps.drag_file = lambda p: deps.drag_calls.append(p) or True
+
+    assert Sender(deps).send_image(str(path)) is True
+
+    assert deps.drag_calls == []
+    assert deps.paste_image_calls == [str(path)]
 
 
 def test_sender_image_clears_draft_when_send_button_missing(tmp_path):

@@ -48,8 +48,11 @@ class BotRuntime:
         collector: ChatCollector | None = None,
         quota: QuotaStore | None = None,
         image_search: object | None = None,
+        local_memes: object | None = None,
         image_rules: object | None = None,
+        image_intent: Callable[[str], ImageRequest | None] | None = None,
         morning_greeting: object | None = None,
+        goodnight_greeting: object | None = None,
     ) -> None:
         self._transport = transport
         self._chat = chat
@@ -58,8 +61,11 @@ class BotRuntime:
         self._collector = collector
         self._quota = quota
         self._image_search = image_search
+        self._local_memes = local_memes
         self._image_rules = image_rules
+        self._image_intent = image_intent
         self._morning_greeting = morning_greeting
+        self._goodnight_greeting = goodnight_greeting
         self._pending: deque[PendingMessage] = deque()
 
     @property
@@ -118,6 +124,8 @@ class BotRuntime:
                 )
             if self._morning_greeting is not None:
                 self._maybe_send_morning_greeting(message)
+            if self._goodnight_greeting is not None:
+                self._maybe_send_goodnight_greeting(message)
             if not message.is_at_me:
                 continue
             cleaned = strip_bot_mentions(
@@ -225,7 +233,69 @@ class BotRuntime:
         self._logger.warning("voice send returned false; falling back to text")
         return False
 
+    def _try_send_local_image(
+        self,
+        message: Message,
+        request: ImageRequest,
+        *,
+        tag: str = "",
+    ) -> bool:
+        library = self._local_memes
+        if library is None:
+            return False
+        try:
+            if tag:
+                hit = library.pick(request.query, tag=tag)
+            else:
+                hit = library.pick(request.query)
+        except Exception:
+            self._logger.exception(
+                "local meme lookup failed; falling back to online search"
+            )
+            return False
+        if hit is None:
+            self._logger.info(
+                "local meme miss group=%s query=%s",
+                message.group,
+                request.query,
+            )
+            return False
+        try:
+            send_image = getattr(self._transport, "send_image", None)
+            if send_image is None:
+                self._logger.warning(
+                    "transport has no image support; fallback to text"
+                )
+                return False
+            ok = bool(send_image(message.group, str(hit.path)))
+        except Exception:
+            self._logger.exception(
+                "local meme send failed; falling back to online search"
+            )
+            return False
+        if ok:
+            self._logger.info(
+                "local meme sent group=%s pack=%s tag=%s caption=%s",
+                message.group,
+                hit.pack_id or "?",
+                hit.tag or "?",
+                hit.caption[:80],
+            )
+        else:
+            self._logger.warning(
+                "local meme send returned false; "
+                "falling back to online search"
+            )
+        return ok
+
     def _try_send_image(
+        self, message: Message, request: ImageRequest
+    ) -> bool:
+        if self._try_send_local_image(message, request):
+            return True
+        return self._try_send_online_image(message, request)
+
+    def _try_send_online_image(
         self, message: Message, request: ImageRequest
     ) -> bool:
         service = self._image_search
@@ -281,10 +351,29 @@ class BotRuntime:
             pending = self._pending.popleft()
             message = pending.message
             started = time.monotonic()
+            also_reply_text = False
             image_request = parse_image_request(pending.text)
             if (
+                image_request is None
+                and self._image_intent is not None
+                and (
+                    self._image_search is not None
+                    or self._local_memes is not None
+                )
+            ):
+                try:
+                    image_request = self._image_intent(pending.text)
+                except Exception:
+                    self._logger.exception(
+                        "image intent detection failed"
+                    )
+                    image_request = None
+            if (
                 image_request is not None
-                and self._image_search is not None
+                and (
+                    self._image_search is not None
+                    or self._local_memes is not None
+                )
             ):
                 sent_image = self._try_send_image(
                     message, image_request
@@ -309,14 +398,60 @@ class BotRuntime:
                     image_request.search_query,
                     time.monotonic() - started,
                 )
+                also_reply_text = bool(
+                    getattr(image_request, "also_text", False)
+                )
                 batch = self._transport.poll()
                 if batch is not None:
                     self._ingest(batch)
-                continue
+                if also_reply_text:
+                    self._logger.info(
+                        "image request also asks for text; "
+                        "replying text too"
+                    )
+                else:
+                    continue
             if (
-                self._image_rules is not None
-                and self._image_search is not None
+                not also_reply_text
+                and self._image_rules is not None
+                and (
+                    self._image_search is not None
+                    or self._local_memes is not None
+                )
             ):
+                if self._local_memes is not None:
+                    local_candidate = self._image_rules.consider_local(
+                        pending.text
+                    )
+                    if local_candidate is not None:
+                        local_request = ImageRequest(
+                            query=local_candidate.query,
+                            sticker=False,
+                            original=pending.text,
+                        )
+                        if self._try_send_local_image(
+                            message,
+                            local_request,
+                            tag=local_candidate.tag,
+                        ):
+                            self._logger.info(
+                                "image rule local sent group=%s id=%s "
+                                "query=%s tag=%s elapsed=%.2fs",
+                                message.group,
+                                local_candidate.rule_id,
+                                local_candidate.query,
+                                local_candidate.tag,
+                                time.monotonic() - started,
+                            )
+                            batch = self._transport.poll()
+                            if batch is not None:
+                                self._ingest(batch)
+                            continue
+                        self._logger.info(
+                            "image rule local produced no image; "
+                            "trying online gate id=%s",
+                            local_candidate.rule_id,
+                        )
                 candidate = self._image_rules.consider(
                     message.group, pending.text
                 )
@@ -326,7 +461,7 @@ class BotRuntime:
                         sticker=False,
                         original=pending.text,
                     )
-                    if self._try_send_image(
+                    if self._try_send_online_image(
                         message, soft_request
                     ):
                         self._image_rules.mark_sent(
@@ -392,7 +527,10 @@ class BotRuntime:
             chunks = split_reply(result.reply, config.max_reply_chars)
             self._logger.info("reply chunks=%d", len(chunks))
             for index, chunk in enumerate(chunks, start=1):
-                batch = self._transport.poll()
+                # Read the current pane without triggering scroll/switch
+                # refreshes: a refresh immediately before sending can race
+                # the input/quote state and lose the already-generated reply.
+                batch = self._transport.poll(allow_refresh=False)
                 if batch is None:
                     self._logger.warning(
                         "group no longer whitelisted; aborting send"
@@ -438,6 +576,26 @@ class BotRuntime:
             )
         except Exception:
             self._logger.exception("morning greeting failed")
+
+    def _maybe_send_goodnight_greeting(
+        self, message: Message
+    ) -> None:
+        try:
+            greeting = self._goodnight_greeting.consider(message)
+            if greeting is None:
+                return
+            sent = self._send_with_quote(message, greeting.text)
+            self._goodnight_greeting.record_result(greeting, sent)
+            self._logger.info(
+                "goodnight greeting group=%s sender=%s recipient=%s "
+                "sent=%s",
+                greeting.group,
+                greeting.sender,
+                greeting.recipient,
+                sent,
+            )
+        except Exception:
+            self._logger.exception("goodnight greeting failed")
 
     def run_forever(self, sleep: Callable[[float], None]) -> None:
         delays = (1.0, 2.0, 5.0, 10.0, 30.0)

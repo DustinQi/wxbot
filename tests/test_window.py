@@ -6,6 +6,7 @@ from bridge.window import (
     select_main_window,
     select_onscreen_window_ids,
     select_viewer_window,
+    set_minimized,
 )
 
 
@@ -143,3 +144,57 @@ def test_select_onscreen_window_ids_filters_visible_wechat_windows():
     missing.pop("kCGWindowIsOnscreen", None)
     other = _win(4, 2, 0, 0, 0, 880, 640)
     assert select_onscreen_window_ids([visible, hidden, missing, other], 1) == {1}
+
+
+def test_set_minimized_falls_back_to_ax_windows_when_main_window_missing(
+    monkeypatch,
+):
+    import ApplicationServices
+    import AppKit
+
+    ax_app = object()
+    ax_window = object()
+    calls = []
+    activated = []
+
+    class DummyApp:
+        def processIdentifier(self):
+            return 7
+
+        def activateWithOptions_(self, options):
+            activated.append(options)
+
+    class DummyRunningApplication:
+        @staticmethod
+        def runningApplicationsWithBundleIdentifier_(_bundle_id):
+            return [DummyApp()]
+
+    monkeypatch.setattr(
+        AppKit, "NSRunningApplication", DummyRunningApplication
+    )
+    monkeypatch.setattr(
+        ApplicationServices,
+        "AXUIElementCreateApplication",
+        lambda pid: ax_app,
+    )
+
+    def copy_attribute(element, name, _options):
+        if name == "AXMainWindow":
+            return -25212, None
+        if name == "AXWindows":
+            return 0, [ax_window]
+        raise AssertionError(name)
+
+    monkeypatch.setattr(
+        ApplicationServices, "AXUIElementCopyAttributeValue", copy_attribute
+    )
+    monkeypatch.setattr(
+        ApplicationServices,
+        "AXUIElementSetAttributeValue",
+        lambda element, name, value: calls.append((element, name, value)),
+    )
+
+    set_minimized(WindowInfo(45, 280, 130, 880, 640), False)
+
+    assert calls == [(ax_window, "AXMinimized", False)]
+    assert activated == [1]

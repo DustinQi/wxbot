@@ -7,7 +7,7 @@ New code should construct a Transport implementation directly and pass it to
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -43,13 +43,17 @@ class MonitorDeps:
         Callable[[Any], Callable[[OcrRow], bool]] | None
     ) = None
     sender_resolver: Callable[[str, str], str] | None = None
+    known_sender_names: Callable[[str], Sequence[str]] | None = None
     crop_image: (
         Callable[[Any, float, float, float, float], Any] | None
     ) = None
     scale_image: Callable[[Any, float], Any] | None = None
     image_search: Any = None
+    local_memes: Any = None
     image_rules: Any = None
+    image_intent: Any = None
     morning_greeting: Any = None
+    goodnight_greeting: Any = None
 
 
 class Monitor:
@@ -69,6 +73,7 @@ class Monitor:
             quote_resolver=deps.quote_resolver,
             quote_row_checker=deps.quote_row_checker,
             sender_resolver=deps.sender_resolver,
+            known_sender_names=deps.known_sender_names,
             crop_image=deps.crop_image,
             scale_image=deps.scale_image,
         )
@@ -80,8 +85,11 @@ class Monitor:
             collector=deps.collector,
             quota=deps.quota,
             image_search=deps.image_search,
+            local_memes=deps.local_memes,
             image_rules=deps.image_rules,
+            image_intent=deps.image_intent,
             morning_greeting=deps.morning_greeting,
+            goodnight_greeting=deps.goodnight_greeting,
         )
 
     @property

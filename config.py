@@ -70,11 +70,16 @@ class Config:
     image_soft_daily_limit: int
     image_soft_cooldown_seconds: float
     image_soft_rule_cooldown_seconds: float
+    image_soft_local_probability: float
     image_rules_file: str
     image_rule_state_file: str
+    local_meme_enabled: bool
+    local_meme_library_dir: str
     morning_greeting_enabled: bool
     morning_greeting_file: str
     morning_greeting_state_file: str
+    goodnight_greeting_enabled: bool
+    goodnight_greeting_state_file: str
     chat_history_enabled: bool
     chat_history_max_hours: int
     chat_history_max_chars: int
@@ -364,6 +369,13 @@ def load_config(env: Mapping[str, str]) -> Config:
             600.0,
             minimum=0.0,
         ),
+        image_soft_local_probability=_float(
+            env,
+            "IMAGE_SOFT_LOCAL_PROBABILITY",
+            0.2,
+            minimum=0.0,
+            maximum=1.0,
+        ),
         image_rules_file=_str(
             env, "IMAGE_RULES_FILE", "prompts/image_rules.json"
         ),
@@ -371,6 +383,12 @@ def load_config(env: Mapping[str, str]) -> Config:
             env,
             "IMAGE_RULE_STATE_FILE",
             "runtime/image_rules_state.json",
+        ),
+        local_meme_enabled=_bool(
+            env, "LOCAL_MEME_ENABLED", False
+        ),
+        local_meme_library_dir=_str(
+            env, "LOCAL_MEME_LIBRARY_DIR", "runtime/meme_library"
         ),
         morning_greeting_enabled=_bool(
             env, "MORNING_GREETING_ENABLED", False
@@ -384,6 +402,14 @@ def load_config(env: Mapping[str, str]) -> Config:
             env,
             "MORNING_GREETING_STATE_FILE",
             "runtime/morning_greeting_state.json",
+        ),
+        goodnight_greeting_enabled=_bool(
+            env, "GOODNIGHT_GREETING_ENABLED", False
+        ),
+        goodnight_greeting_state_file=_str(
+            env,
+            "GOODNIGHT_GREETING_STATE_FILE",
+            "runtime/goodnight_greeting_state.json",
         ),
         chat_history_enabled=_bool(
             env, "CHAT_HISTORY_ENABLED", True

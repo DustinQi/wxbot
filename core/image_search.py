@@ -36,6 +36,7 @@ class ImageRequest:
     query: str
     sticker: bool = False
     original: str = ""
+    also_text: bool = False
 
     @property
     def search_query(self) -> str:

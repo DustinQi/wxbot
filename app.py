@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import fcntl
+import json
 import os
 import signal
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -10,7 +12,14 @@ from typing import IO, Any
 
 from dotenv import load_dotenv
 
-from bridge.actions import ActionDeps, Sender
+from bridge.actions import (
+    ActionDeps,
+    Sender,
+    find_send_button,
+    find_send_button_by_region_ocr,
+    input_click_point,
+    send_button_click_point,
+)
 from bridge.capture import (
     capture_region_image,
     capture_window_image,
@@ -24,7 +33,12 @@ from bridge.capture import (
     upscale_image,
 )
 from bridge.dedupe import MessageTracker
-from bridge.layout import canonical_member_alias, canonical_sender
+from bridge.layout import (
+    INPUT_AREA_RATIO,
+    canonical_member_alias,
+    canonical_sender,
+    normalize_text,
+)
 from bridge.monitor import Monitor, MonitorDeps
 from bridge.ocr import recognize
 from bridge.quotes import QuoteResolver, QuoteResolverDeps
@@ -40,11 +54,18 @@ from core.chat import ChatService
 from core.collector import ChatCollector
 from core.deepseek import DeepSeekClient
 from core.history_tools import ChatHistoryToolbox
+from core.image_intent import infer_image_request
 from core.image_search import ImageSearchService
-from core.image_rules import ImageRuleGate, load_image_rules
+from core.image_rules import (
+    ImageRuleGate,
+    load_image_rules,
+    load_mood_triggers,
+)
+from core.goodnight_greeting import GoodnightGreetingGate
 from core.learning import LearningScheduler, ProfileLearner
 from core.learning_state import LearningState, group_key
 from core.memory import GroupMemory
+from core.meme_library import LocalMemeLibrary
 from core.morning_greeting import MorningGreetingGate, load_greeting_book
 from core.profiles import ProfileStore
 from core.prompt import PromptBuilder
@@ -53,6 +74,7 @@ from core.roster import load_roster, render_roster
 from core.search_gate import needs_web_search
 from core.style import StyleLearner
 from core.tool_router import ToolRouter
+from core.tcc_permissions import system_events_authorized
 from core.web_tools import WebToolbox
 from logging_setup import setup_logging
 
@@ -423,6 +445,171 @@ def paste_image_file(path: str) -> None:
     CGEventPost(kCGHIDEventTap, up)
 
 
+def _set_frontmost_process(name: str) -> bool:
+    """Use System Events (not Finder Apple Events) for window activation."""
+    try:
+        subprocess.run(
+            [
+                "osascript",
+                "-e",
+                'tell application "System Events" to set frontmost '
+                f'of process "{name}" to true',
+            ],
+            check=True,
+            capture_output=True,
+            timeout=10,
+        )
+        return True
+    except Exception:
+        return False
+
+
+def drag_file_to_chat(
+    image_path: str,
+    *,
+    chat_pane_x_ratio: float = 0.32,
+    logger=None,
+) -> bool:
+    """Send a GIF by dragging its Finder icon into the active WeChat chat.
+
+    The clipboard path converts GIFs to a static PNG on WeChat 4.2.1.  A
+    real Finder drag keeps the animation and WeChat labels the message as
+    [动画表情].  If anything here fails the caller falls back to the
+    clipboard path (which still sends static images correctly).
+    """
+    from Quartz import (
+        CGEventCreateMouseEvent,
+        CGEventPost,
+        kCGHIDEventTap,
+        kCGEventLeftMouseDown,
+        kCGEventLeftMouseDragged,
+        kCGEventLeftMouseUp,
+        kCGEventMouseMoved,
+        kCGMouseButtonLeft,
+    )
+
+    path = Path(image_path)
+    if path.suffix.lower() != ".gif" or not path.is_file():
+        return False
+    window = find_wechat_window()
+    if window is None:
+        return False
+    if logger is not None:
+        logger.info("GIF drag start path=%s", path.name)
+
+    try:
+        subprocess.run(
+            ["/usr/bin/open", "-R", str(path)],
+            check=True,
+            capture_output=True,
+            timeout=15,
+        )
+        time.sleep(0.8)
+        if not _set_frontmost_process("Finder"):
+            if logger is not None:
+                logger.warning("GIF drag: could not focus Finder")
+            return False
+        time.sleep(0.7)
+
+        start_x = start_y = None
+        image = None
+        width = height = 0
+        rows = []
+        for _ in range(4):
+            image, screen_width, screen_height = capture_full_screen()
+            width, height = image_size(image)
+            rows = recognize(image)
+            wanted = {
+                normalize_text(path.name).casefold(),
+                normalize_text(path.stem).casefold(),
+            }
+            matches = [
+                row
+                for row in rows
+                if normalize_text(row.text).casefold() in wanted
+            ]
+            if matches:
+                row = matches[0]
+                start_x = (
+                    row.x + row.w / 2
+                ) * screen_width / width
+                start_y = (
+                    row.y + row.h / 2
+                ) * screen_height / height
+                break
+            time.sleep(0.3)
+        if start_x is None or start_y is None:
+            if logger is not None:
+                logger.warning(
+                    "GIF drag: filename not found in Finder screenshot "
+                    "path=%s",
+                    path.name,
+                )
+            _set_frontmost_process("WeChat")
+            activate_wechat()
+            return False
+
+        target_x, target_y = input_click_point(window)
+
+        def mouse(kind: int, x: float, y: float) -> None:
+            event = CGEventCreateMouseEvent(
+                None, kind, (x, y), kCGMouseButtonLeft
+            )
+            CGEventPost(kCGHIDEventTap, event)
+
+        mouse(kCGEventMouseMoved, start_x, start_y)
+        time.sleep(0.2)
+        mouse(kCGEventLeftMouseDown, start_x, start_y)
+        time.sleep(0.25)
+        for step in range(1, 41):
+            ratio = step / 40
+            mouse(
+                kCGEventLeftMouseDragged,
+                start_x + (target_x - start_x) * ratio,
+                start_y + (target_y - start_y) * ratio,
+            )
+            time.sleep(0.03)
+        time.sleep(0.4)
+        mouse(kCGEventLeftMouseUp, target_x, target_y)
+        time.sleep(1.0)
+        # The drop normally activates WeChat.  Make that explicit before
+        # locating the send button so a window transition cannot hide it.
+        _set_frontmost_process("WeChat")
+        activate_wechat()
+
+        image = capture_window_image(window.window_id)
+        width, height = image_size(image)
+        rows = recognize(image)
+        chat_left = width * chat_pane_x_ratio
+        button = find_send_button(
+            rows,
+            input_top=height * INPUT_AREA_RATIO,
+            min_x=chat_left + 0.55 * (width - chat_left),
+        )
+        if button is None:
+            if logger is not None:
+                logger.warning(
+                    "GIF drag: send button not found after drop; clearing"
+                )
+            clear_input_text()
+            return False
+        sx, sy = send_button_click_point(window, button, width, height)
+        click_at(sx, sy)
+        time.sleep(0.8)
+        if logger is not None:
+            logger.info("GIF drag sent path=%s", path.name)
+        return True
+    except Exception as exc:  # noqa: BLE001 - caller must fall back
+        if logger is not None:
+            logger.warning("GIF drag failed: %s", exc)
+        try:
+            _set_frontmost_process("WeChat")
+            activate_wechat()
+        except Exception:
+            pass
+        return False
+
+
 def clear_input_text() -> None:
     from Quartz import (
         CGEventCreateKeyboardEvent,
@@ -458,6 +645,49 @@ def activate_wechat() -> None:
 
 
 def build_sender(config: Config, logger) -> Sender:
+    def save_send_failure_evidence(image, rows, reason, text):
+        """Persist the frame and OCR rows as JSON for post-mortem diagnosis."""
+        try:
+            path = save_debug_capture(image, config.capture_dir)
+            width, height = image_size(image)
+            payload = {
+                "time": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+                "reason": reason,
+                "reply": text,
+                "width": width,
+                "height": height,
+                "ocr_rows": [
+                    {
+                        "text": row.text,
+                        "x": row.x,
+                        "y": row.y,
+                        "w": row.w,
+                        "h": row.h,
+                        "confidence": row.confidence,
+                    }
+                    for row in rows
+                ],
+            }
+            Path(path).with_suffix(".json").write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            cleanup_captures(
+                config.capture_dir,
+                config.capture_keep,
+                config.capture_max_age_hours,
+            )
+            logger.warning(
+                "send failure evidence path=%s reason=%s ocr_rows=%d",
+                path,
+                reason,
+                len(rows),
+            )
+            return path
+        except Exception:
+            logger.exception("failed to save send failure evidence")
+            return None
+
     deps = ActionDeps(
         get_window=find_wechat_window,
         capture_region=lambda window: capture_region_image(
@@ -480,6 +710,13 @@ def build_sender(config: Config, logger) -> Sender:
         logger=logger,
         capture_screen=capture_full_screen,
         paste_image=paste_image_file,
+        drag_file=lambda image_path: drag_file_to_chat(
+            image_path,
+            chat_pane_x_ratio=config.chat_pane_x_ratio,
+            logger=logger,
+        ),
+        save_failure_evidence=save_send_failure_evidence,
+        ocr_send_button_region=find_send_button_by_region_ocr,
     )
     return Sender(
         deps,
@@ -516,18 +753,30 @@ def build_monitor(
         config.profile_max_chars,
         logger=logger,
     )
-    morning_greeting = None
-    if config.morning_greeting_enabled:
+    greeting_book = None
+    if (
+        config.morning_greeting_enabled
+        or config.goodnight_greeting_enabled
+    ):
         greeting_book = load_greeting_book(
             config.morning_greeting_file, logger=logger
         )
-        if greeting_book is not None:
-            morning_greeting = MorningGreetingGate(
-                book=greeting_book,
-                profile_store=profile_store,
-                state_path=config.morning_greeting_state_file,
-                logger=logger,
-            )
+    morning_greeting = None
+    if config.morning_greeting_enabled and greeting_book is not None:
+        morning_greeting = MorningGreetingGate(
+            book=greeting_book,
+            profile_store=profile_store,
+            state_path=config.morning_greeting_state_file,
+            logger=logger,
+        )
+    goodnight_greeting = None
+    if config.goodnight_greeting_enabled and greeting_book is not None:
+        goodnight_greeting = GoodnightGreetingGate(
+            book=greeting_book,
+            profile_store=profile_store,
+            state_path=config.goodnight_greeting_state_file,
+            logger=logger,
+        )
     collector = None
     state = None
     if config.learning_enabled:
@@ -627,6 +876,11 @@ def build_monitor(
         emoji_max_per_reply=config.emoji_max_per_reply,
         voice_enabled=config.voice_enabled,
     )
+    local_memes = None
+    if config.local_meme_enabled:
+        local_memes = LocalMemeLibrary(
+            config.local_meme_library_dir, logger=logger
+        )
     image_search = None
     image_rule_gate = None
     if config.image_search_enabled:
@@ -643,19 +897,31 @@ def build_monitor(
             logger=logger,
             vision_client=image_search_client,
         )
-        if config.image_rules_enabled:
-            image_rule_gate = ImageRuleGate(
-                rules=load_image_rules(
-                    config.image_rules_file, logger
-                ),
-                daily_limit=config.image_soft_daily_limit,
-                cooldown_seconds=config.image_soft_cooldown_seconds,
-                rule_cooldown_seconds=(
-                    config.image_soft_rule_cooldown_seconds
-                ),
-                state_path=config.image_rule_state_file,
-                logger=logger,
-            )
+    if config.image_rules_enabled and (
+        image_search is not None or local_memes is not None
+    ):
+        image_rule_gate = ImageRuleGate(
+            rules=load_image_rules(
+                config.image_rules_file, logger
+            ),
+            daily_limit=config.image_soft_daily_limit,
+            cooldown_seconds=config.image_soft_cooldown_seconds,
+            rule_cooldown_seconds=(
+                config.image_soft_rule_cooldown_seconds
+            ),
+            local_probability=config.image_soft_local_probability,
+            mood_triggers=load_mood_triggers(
+                config.image_rules_file, logger
+            ),
+            state_path=config.image_rule_state_file,
+            logger=logger,
+        )
+    image_intent = None
+    if config.image_search_enabled or config.local_meme_enabled:
+
+        def image_intent(text: str):
+            return infer_image_request(text, client, logger=logger)
+
     quota = QuotaStore(
         path=config.quota_file,
         daily_limit=config.member_daily_limit,
@@ -716,9 +982,9 @@ def build_monitor(
             logger=logger,
         )
     )
-    def resolve_sender(group: str, sender: str) -> str:
+    def known_sender_names(group: str) -> tuple[str, ...]:
         members = profile_store.load(group).get("members", {})
-        known = [
+        return tuple([
             *config.primary_users,
             *(
                 alias
@@ -729,7 +995,10 @@ def build_monitor(
             *config.bot_nickname_aliases,
             *members.keys(),
             *load_roster(config.roster_dir, group),
-        ]
+        ])
+
+    def resolve_sender(group: str, sender: str) -> str:
+        known = known_sender_names(group)
         resolved = canonical_sender(sender, known)
         return canonical_member_alias(
             resolved, config.member_aliases
@@ -739,7 +1008,12 @@ def build_monitor(
         capture=lambda: capture_current_window(logger),
         ocr=build_ocr(config, logger),
         image_size=image_size,
-        tracker=MessageTracker(),
+        tracker=MessageTracker(
+            mention_names=(
+                config.bot_nickname,
+                *config.bot_nickname_aliases,
+            )
+        ),
         chat=chat,
         sender=build_sender(config, logger),
         config=config,
@@ -753,11 +1027,15 @@ def build_monitor(
         quote_resolver=quote_resolver,
         quote_row_checker=build_quote_row_checker,
         sender_resolver=resolve_sender,
+        known_sender_names=known_sender_names,
         crop_image=crop_image,
         scale_image=upscale_image,
         image_search=image_search,
+        local_memes=local_memes,
         image_rules=image_rule_gate,
+        image_intent=image_intent,
         morning_greeting=morning_greeting,
+        goodnight_greeting=goodnight_greeting,
     )
     monitor = Monitor(deps)
     scheduler = None
@@ -822,6 +1100,13 @@ def main() -> int:
     signal.signal(signal.SIGTERM, stop)
 
     logger.info("wxbot starting")
+    auth = system_events_authorized()
+    if auth is False:
+        logger.warning(
+            "System Events automation authorization missing; open "
+            "System Settings > Privacy & Security > Automation and "
+            "enable System Events for Python (GIF drag would prompt)"
+        )
     monitor, scheduler = build_monitor(config, logger)
     if scheduler is not None:
         scheduler.start()

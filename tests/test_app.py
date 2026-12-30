@@ -105,6 +105,90 @@ def test_build_monitor_wires_image_rule_gate(tmp_path, monkeypatch):
     assert gate._rule_cooldown_seconds == 600
 
 
+def test_build_monitor_wires_gif_drag_sender(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {**BASE, "LEARNING_ENABLED": "false"}
+    )
+    monitor, _ = build_monitor(
+        config, logging.getLogger("test")
+    )
+    assert callable(monitor._deps.sender._deps.drag_file)
+
+
+def test_send_failure_evidence_saver_writes_json_sidecar(
+    tmp_path, monkeypatch
+):
+    import json
+
+    import app as app_module
+    from bridge.models import OcrRow
+
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {**BASE, "LEARNING_ENABLED": "false"}
+    )
+    monitor, _ = build_monitor(config, logging.getLogger("test"))
+    saver = monitor._deps.sender._deps.save_failure_evidence
+    assert callable(saver)
+
+    def fake_save(image, capture_dir):
+        path = tmp_path / "failure.png"
+        path.write_bytes(b"png")
+        return str(path)
+
+    monkeypatch.setattr(app_module, "save_debug_capture", fake_save)
+    monkeypatch.setattr(app_module, "image_size", lambda image: (1760, 1280))
+    rows = [OcrRow("发送", 1635.0, 1197.0, 53.0, 30.0)]
+    saved = saver(object(), rows, "send_button_not_found", "回复")
+
+    assert saved == str(tmp_path / "failure.png")
+    payload = json.loads(
+        (tmp_path / "failure.json").read_text(encoding="utf-8")
+    )
+    assert payload["reason"] == "send_button_not_found"
+    assert payload["reply"] == "回复"
+    assert payload["ocr_rows"][0]["text"] == "发送"
+
+
+def test_build_monitor_wires_local_meme_library_when_enabled(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    library = tmp_path / "library"
+    (library / "files").mkdir(parents=True)
+    image = library / "files" / "meme.jpg"
+    image.write_bytes(b"meme")
+    (library / "library.json").write_text(
+        '{"memes": [{"path": "files/meme.jpg", '
+        '"pack_id": "p", "pack_name": "pack", "tag": "happy", '
+        '"caption": "test", "keywords": "test"}]}',
+        encoding="utf-8",
+    )
+    config = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "false",
+            "LOCAL_MEME_ENABLED": "true",
+            "LOCAL_MEME_LIBRARY_DIR": str(library),
+            "IMAGE_RULES_ENABLED": "true",
+        }
+    )
+    monitor, _ = build_monitor(config, logging.getLogger("test"))
+    assert monitor._deps.local_memes is monitor._runtime._local_memes
+    assert monitor._deps.local_memes.count == 1
+    assert monitor._deps.image_search is None
+    assert monitor._deps.image_rules is not None
+
+    disabled = load_config(
+        {**BASE, "LEARNING_ENABLED": "false"}
+    )
+    disabled_monitor, _ = build_monitor(
+        disabled, logging.getLogger("test")
+    )
+    assert disabled_monitor._deps.local_memes is None
+
+
 def test_build_monitor_wires_web_search_provider(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     config = load_config(
@@ -327,6 +411,44 @@ def test_build_monitor_omits_morning_greeting_by_default(
     config = load_config({**BASE, "LEARNING_ENABLED": "false"})
     monitor, _ = build_monitor(config, logging.getLogger("test"))
     assert monitor._runtime._morning_greeting is None
+
+
+def test_build_monitor_wires_goodnight_greeting_when_enabled(
+    tmp_path, monkeypatch
+):
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.chdir(tmp_path)
+    config = load_config(
+        {
+            **BASE,
+            "LEARNING_ENABLED": "false",
+            "GOODNIGHT_GREETING_ENABLED": "true",
+            "MORNING_GREETING_FILE": str(
+                root / "prompts" / "morning_greeting.json"
+            ),
+            "GOODNIGHT_GREETING_STATE_FILE": str(
+                tmp_path / "goodnight_state.json"
+            ),
+        }
+    )
+    monitor, _ = build_monitor(config, logging.getLogger("test"))
+    assert monitor._runtime._goodnight_greeting is not None
+    assert (
+        monitor._runtime._goodnight_greeting
+        is monitor._deps.goodnight_greeting
+    )
+    assert monitor._runtime._morning_greeting is None
+
+
+def test_build_monitor_omits_goodnight_greeting_by_default(
+    tmp_path, monkeypatch
+):
+    monkeypatch.chdir(tmp_path)
+    config = load_config({**BASE, "LEARNING_ENABLED": "false"})
+    monitor, _ = build_monitor(config, logging.getLogger("test"))
+    assert monitor._runtime._goodnight_greeting is None
 
 
 def test_switch_chat_and_back_clicks_fallback_then_group(monkeypatch):
@@ -603,6 +725,11 @@ def test_build_monitor_wires_sender_canonicalization(tmp_path, monkeypatch):
     assert resolve is not None
     assert resolve("bot-test", "DustinO") == "DustinQ"
     assert resolve("bot-test", "陌生人") == "陌生人"
+    known_sender_names = (
+        monitor._transport._known_sender_names
+    )
+    assert known_sender_names is not None
+    assert "DustinQ" in known_sender_names("bot-test")
 
 
 def test_build_monitor_unifies_configured_member_aliases(

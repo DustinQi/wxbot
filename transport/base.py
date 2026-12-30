@@ -28,7 +28,9 @@ class Transport(Protocol):
     def active_group(self) -> str | None:
         ...
 
-    def poll(self) -> list[Message] | None:
+    def poll(
+        self, *, allow_refresh: bool = True
+    ) -> list[Message] | None:
         ...
 
     def send_text(self, group: str, text: str) -> bool:

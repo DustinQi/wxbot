@@ -700,3 +700,78 @@ def test_consecutive_messages_with_gray_senders_and_image_quotes():
     ]
     assert [m.quote.has_image_hint for m in msgs] == [True, True]
     assert [m.quote.label_row for m in msgs] == [rows[3], rows[6]]
+
+
+def test_known_sender_label_binds_to_tall_image_without_nearby_text():
+    # Real OCR layout from the 2026-12-28 08:33 long car-photo message.
+    rows = [
+        OcrRow("估计是的", 758.6, 121.0, 117.6, 34.3),
+        OcrRow("1.5的小黄车", 735.7, 219.1, 136.8, 31.4),
+        OcrRow("哈哈哈哈", 762.3, 279.9, 114.0, 34.8),
+        OcrRow("一颗苹果、", 739.6, 458.0, 117.7, 27.0),
+        OcrRow("vivo X300 Pro|m", 751.0, 935.0, 136.6, 19.3),
+        OcrRow(
+            "147mm $/2.67 1/00s 1S0m8",
+            921.7,
+            931.6,
+            129.0,
+            22.7,
+        ),
+    ]
+    msgs = parse_messages(
+        rows,
+        1760,
+        1280,
+        "今年一起发大财",
+        0.32,
+        known_sender_names=("一颗苹果、", "1.5的小黄车"),
+    )
+    assert any(
+        m.sender == "一颗苹果、" and "147mm" in m.text for m in msgs
+    )
+    assert ("群成员", "一颗苹果、") not in [
+        (m.sender, m.text) for m in msgs
+    ]
+    assert any(
+        m.sender == "1.5的小黄车" and m.text == "哈哈哈哈"
+        for m in msgs
+    )
+
+
+def test_quote_splits_from_message_when_gap_is_below_old_threshold():
+    # Real OCR geometry from the 2026-12-28 09:10 L quote. The quote line
+    # is taller than the message line, so the old 1.8x-height gap test
+    # (64.8px vs 68.8px) joined them into one non-muted message block.
+    message = OcrRow(
+        "你什么时候想起临刑前的雨？", 758.6, 250.0, 356.6, 34.4
+    )
+    q1 = OcrRow(
+        "小齐哥：小齐哥向胡总道早安～“我去旅行，是因为我",
+        758.6,
+        314.8,
+        565.2,
+        38.2,
+    )
+    q2 = OcrRow(
+        "决定了要去，并不是因为对风景的兴趣。”—加西…",
+        758.6,
+        348.9,
+        569.0,
+        42.1,
+    )
+    msgs = parse_messages(
+        [message, q1, q2],
+        1760,
+        1280,
+        "今年一起发大财",
+        0.32,
+        is_muted=lambda row: row in (q1, q2),
+    )
+    assert len(msgs) == 1
+    assert msgs[0].text == "你什么时候想起临刑前的雨？"
+    assert msgs[0].quote is not None
+    assert msgs[0].quote.sender == "小齐哥"
+    assert msgs[0].quote.text == (
+        "小齐哥向胡总道早安～“我去旅行，是因为我\n"
+        "决定了要去，并不是因为对风景的兴趣。”—加西…"
+    )
